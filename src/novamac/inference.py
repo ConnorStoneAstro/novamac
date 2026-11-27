@@ -47,9 +47,9 @@ Schedule (see hmc.py for the method)
 Mass matrix: fixed in shape, inv_mass(t) = inv_mass0 + mass_sigma_fraction *
 sigma(t)^2 on the scene, with inv_mass0 a Gauss-Newton estimate of the t = 0
 posterior variance made at setup (analytic on the scene, jacobian.py; probed
-on the other blocks) and refreshed once, at mass_refresh_t x t_start, from
-the chains' denoised scene together with the Jacobian diagonal of the
-likelihood broadening. Nothing else about it is learned from the chain. The step size is adapted per chain every chunk_steps (x0.7 / x1.2,
+on the other blocks) and refreshed at the end of the warmup and at the start
+of every plateau (mass_refresh) from the chains' denoised scenes, together
+with the Jacobian diagonal of the likelihood broadening. Nothing else about it is learned from the chain. The step size is adapted per chain every chunk_steps (x0.7 / x1.2,
 faster during warmup) and is the one thing to watch: a collapsing step size
 means some direction is badly preconditioned or the target is misbehaving.
 
@@ -222,12 +222,17 @@ class Novamac:
     # broadening makes the actual target somewhat narrower, which only costs a
     # smaller step size while sigma_t is large.
     mass_sigma_fraction = 0.5
-    # One refresh of inv_mass0's scene part and of diag(JJ^T) (the likelihood
-    # broadening) from the chains' mean squared denoised scene, when t first
-    # reaches mass_refresh_t x t_start (None: never). The setup values describe
-    # the initial stack; by then the chains have found the host. One refresh
-    # shared by the chains on purpose: per-chain updates every chunk were unstable.
-    mass_refresh_t = 0.5
+    # Refreshes of inv_mass0's scene part and of diag(JJ^T) (the likelihood
+    # broadening) from the chains' denoised scenes: at the end of the warmup
+    # and at the start of every plateau (False: never). The setup values
+    # describe the blurred initial stack, whose cores are far fainter than the
+    # sharp scene the chains settle on (diag(JJ^T) rises 16-130x at a bright
+    # core). Shared by the chains, from the per-pixel median over chains of
+    # the squared intensity so that one chain's spike does not set it, and
+    # only where the target changes anyway: the broadening scales with the
+    # squared intensity and carries no log-determinant, so per-chain updates
+    # every chunk can ratchet a region brighter (and were unstable).
+    mass_refresh = True
 
     # Diffusion time at which each parameter block is released (frozen at its
     # initial value while t is above this). The scene is always free. While the
@@ -1106,8 +1111,8 @@ class Novamac:
 
         # Jacobian diagonals (analytic, jacobian.SceneJacobian) at the initial
         # scene: diag(JJ^T) for the likelihood broadening and the scene's
-        # Gauss-Newton curvature for the mass matrix (both refreshed once at
-        # mass_refresh_t x t_start below)
+        # Gauss-Newton curvature for the mass matrix (both refreshed after the
+        # warmup and at every plateau start below, mass_refresh)
         # ----------------------------------------------------------------
         jac, scene_curvature = None, None
         scale0 = float(pix.scale.npvalue)
@@ -1257,7 +1262,7 @@ class Novamac:
             "inv_mass0": inv_mass0.astype(np.float32),  # the refresh overwrites this and jj_diag (the setup values stay under *_setup)
             "inv_mass0_setup": inv_mass0.astype(np.float32),
             "jj_diag_setup": jj_np.astype(np.float32),
-            "mass_refresh_step": -1,
+            "mass_refresh_step": [],  # the chunk-start steps at which the mass / Jacobian refresh ran
             **({"pflow_reference": pflow_reference.astype(np.float32)} if pflow_reference is not None else {}),
             "gauss_newton_curvature": gn_curv.astype(np.float32),
             "jj_diag": jj_np.astype(np.float32),
@@ -1344,7 +1349,9 @@ class Novamac:
         inv_mass_at = (
             lambda t: inv_mass0 + self.mass_sigma_fraction * float(sigma_fn(t)) ** 2 * scene_mask
         )  # noqa: E731
-        refresh_t = None if not self.mass_refresh_t else float(self.mass_refresh_t) * t_start
+        # the steps a mass / Jacobian refresh is due at: the end of the warmup and every plateau's first step
+        refresh_due = sorted({int(self.warmup_steps), *(int(p) for p in plateau_starts)}) if self.mass_refresh else []
+        curv_now, jj_now = gn_curv[scene_idx], jj_np
         runners = {}
         # runners are cached by (chunk length, likelihood on, non-scene step on,
         # predictor-only chunk, constant-t chunk): a constant-t chunk (hold,
@@ -1600,18 +1607,20 @@ class Novamac:
                 else:
                     log(f"probed {b.name} at step {s0} (t={ts[s0]:.3f}), stays frozen: {summary}")
 
-            # One refresh of the mass matrix's scene part and of the Jacobian
-            # diagonal from the chains' current denoised scene (mass_refresh_t)
-            if (
-                jac is not None and refresh_t is not None and trace["mass_refresh_step"] < 0
-                and float(ts[s0]) <= refresh_t and s0 < draws_from
-            ):  # fmt: skip
-                with Timer("mass / Jacobian refresh", timings):
-                    I_sq = np.mean(denoised_intensity(positions, float(ts[s0])) ** 2, axis=0)
+            # Refresh of the mass matrix's scene part and of the Jacobian diagonal
+            # from the chains' current denoised scenes (mass_refresh): at the first
+            # chunk at or after each due step, never once the draws have started
+            due = False
+            while refresh_due and s0 >= refresh_due[0]:
+                refresh_due.pop(0)
+                due = True
+            if due and jac is not None and s0 < draws_from:
+                with Timer("mass / Jacobian refresh", timings, quiet=True):
+                    I_sq = np.median(denoised_intensity(positions, float(ts[s0])) ** 2, axis=0)
                     curv_new = jac.curvature(I_sq, scale0).ravel()
                     jj_new = jac.jj_diag(I_sq, scale0)
                 if not (np.all(np.isfinite(curv_new)) and np.all(np.isfinite(jj_new))):
-                    log(f"WARNING: non-finite Jacobian terms at step {s0}; the setup mass matrix and Jacobian diagonal are kept")
+                    log(f"WARNING: non-finite Jacobian terms at step {s0}; the previous mass matrix and Jacobian diagonal are kept")
                 else:
                     scene_old = inv_mass0[scene_idx]
                     inv_mass0 = inv_mass0.copy()
@@ -1619,14 +1628,15 @@ class Novamac:
                     inv_mass0_dev = as_dev(inv_mass0)
                     jj_dev = as_dev(jj_new)
                     trace["inv_mass0"], trace["jj_diag"] = inv_mass0.astype(np.float32), jj_new.astype(np.float32)
+                    trace["mass_refresh_step"].append(s0)
                     log(
-                        f"mass matrix and Jacobian diagonal refreshed at step {s0} (t={ts[s0]:.3f}) from the chains' mean squared "
-                        f"denoised scene: scene curvature max {np.max(gn_curv[scene_idx]):.3g} -> {np.max(curv_new):.3g} "
+                        f"mass matrix and Jacobian diagonal refreshed at step {s0} (t={ts[s0]:.3f}) from the chains' median squared "
+                        f"denoised scene: scene curvature max {np.max(curv_now):.3g} -> {np.max(curv_new):.3g} "
                         f"(prior precision {np.max(precision[scene_idx]):.3g}), scene inv_mass0 median {np.median(scene_old):.3g} -> "
-                        f"{np.median(inv_mass0[scene_idx]):.3g}; diag(JJ^T) median {np.median(jj_np):.3g} -> {np.median(jj_new):.3g}, "
-                        f"max {np.max(jj_np):.3g} -> {np.max(jj_new):.3g}"
+                        f"{np.median(inv_mass0[scene_idx]):.3g}, min {np.min(inv_mass0[scene_idx]):.3g}; diag(JJ^T) median "
+                        f"{np.median(jj_now):.3g} -> {np.median(jj_new):.3g}, max {np.max(jj_now):.3g} -> {np.max(jj_new):.3g}"
                     )
-                trace["mass_refresh_step"] = s0
+                    curv_now, jj_now = curv_new, jj_new
 
             pred_only = bool(pred_chunks[ci])  # a predictor-only ramp chunk
             const_t = (not pred_only) and bool(np.all(ts_prev[s0:s1] == ts[s0:s1]))  # the target does not move: hold, plateau

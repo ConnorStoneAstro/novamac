@@ -79,10 +79,8 @@ def test_posterior_run_plots_and_diagnostics(tmp_path, prior_dir, synthetic):
     assert np.any(np.isfinite(trace["gibbs_accept"])), "Gibbs refresh ran"
     assert "prior_offset_value" in trace
     assert "settings" in trace
-    # the one mass / Jacobian refresh happened at the first chunk at or below mass_refresh_t x t_start, before the draws
-    rs = int(trace["mass_refresh_step"])
-    assert 0 < rs < int(trace["draws_from_step"]) and trace["t"][rs] <= Novamac.mass_refresh_t * float(trace["t_start"])
-    assert trace["t"][rs - FAST_SETTINGS["chunk_steps"]] > Novamac.mass_refresh_t * float(trace["t_start"])
+    # the mass / Jacobian refresh ran at the end of the warmup (no plateaus here), before the draws
+    assert list(np.asarray(trace["mass_refresh_step"], dtype=int)) == [FAST_SETTINGS["warmup_steps"]]
     assert not np.array_equal(trace["jj_diag"], trace["jj_diag_setup"]) and np.all(np.isfinite(trace["inv_mass0"]))
     # the draw phase: kernels fixed after hold_adapt_chunks chunks of the hold, no restarts after that
     s = FAST_SETTINGS
@@ -160,6 +158,10 @@ def test_plateau_run(tmp_path, prior_dir, synthetic):
         assert np.allclose(trace["predictor_rms"][p0 : p0 + s["plateau_steps"]], 0.0)
     assert int(trace["draws_from_step"]) > starts[1] + s["plateau_steps"]
     assert np.all(np.isfinite(trace["logdensity"]))
+    # the mass / Jacobian refresh: after the warmup and at each plateau's first chunk
+    refreshed, n = np.asarray(trace["mass_refresh_step"], dtype=int), s["chunk_steps"]
+    assert list(refreshed) == [s["warmup_steps"]] + [int(-(-p0 // n) * n) for p0 in starts]
+    assert not np.array_equal(trace["jj_diag"], trace["jj_diag_setup"])
     names = list(trace["block_names"]) if "block_names" in trace else []
     if "sky" in names:
         assert trace["block_release_step"][names.index("sky")] < 0, "the frozen sky block is never released"
