@@ -355,6 +355,17 @@ class NCSNpp(eqx.Module):
     must be divisible by ``2 ** (len(ch_mult) - 1)``.  ``Config.check_sizes``
     reports a training size that does not, because the failure otherwise
     surfaces as a shape mismatch in the skip concatenation on the way back up.
+
+    **One departure from the reference: the upsampling blocks change width.**
+    A resampling block resamples first and convolves after, so the reference's
+    ``in_ch -> in_ch`` block on the way up runs both of its 3x3 convolutions
+    at the *finer* resolution with the *coarser* level's width.  Here it is
+    ``in_ch -> the finer level's width``, the same convention the down path
+    already has by construction.  No layer is removed; what goes is a width
+    used nowhere else at that resolution, and the concatenation that follows
+    is narrower by the same amount.  Where two neighbouring levels share a
+    width the block is the reference's exactly, which is the only place
+    ``scripts/crosscheck_ncsnpp.py`` can still compare the two.
     """
 
     time_fourier: FourierFeatures
@@ -463,7 +474,16 @@ class NCSNpp(eqx.Module):
                 norm = _group_norm(ch)
                 conv = _conv(ch, config.in_channels, 3, config.init_scale,
                              key=next_key())
-            resample = block(ch, None, up=True) if level != 0 else None
+            resample = None
+            if level != 0:
+                # Narrows to the finer level's width as it upsamples.  The
+                # reference keeps the coarse width here, and since the block
+                # resamples before its first convolution that ran both 3x3s at
+                # the fine resolution and the coarse width -- 64 channels on
+                # the 128 px grid, where every other convolution is 32.  One
+                # block was 16% of the network; see the class docstring.
+                resample = block(ch, nf * mult[level - 1], up=True)
+                ch = nf * mult[level - 1]
             up.append(_UpLevel(tuple(blocks), norm, conv, resample))
         assert not skip_channels, skip_channels
         self.up_levels = tuple(up)
@@ -666,9 +686,26 @@ class SigmaOffset(eqx.Module):
     0.03% of a dynamic range of 95,000 and recover ``2 * sum_j w_j = 16368``
     against a true ``D = 16384`` without being told it.  A generic MLP on the
     noise embedding manages the same job only after learning the asymptotes
-    from scratch; ``b0 + b1/sigma^2 + b2 log sigma`` -- the shape the old
-    ``"sum"`` models appeared to have -- is 22% out, because that growth was
-    parameterisation drift and not the log density.
+    from scratch.
+
+    **Plus ``a / sigma``, which is not the log density and has to be here
+    anyway.**  ``energy_form='sum'`` writes ``E = sum(h) / sigma``, and the
+    loss sees ``E`` only through ``-grad_x E``, so the part of ``h`` that does
+    not depend on ``x`` is pure gauge and drifts wherever training leaves it.
+    Measured on a trained encoder, that part is the *whole* story: ``sigma *
+    k(sigma)`` is flat to 0.1% across three decades of sigma, so ``k`` is
+    ``const / sigma`` to within a rounding error.  No number of log bands can
+    follow that -- every one of them is bounded as ``sigma -> 0`` -- and the
+    log-only family is stuck 2.2% out *whatever* the drift scale, with the
+    miss largest at small sigma because that is where ``1 / sigma`` is largest.
+    Multiplied by ``D``, that was the ``-1e7`` rise in ``log_prob`` as ``t ->
+    0``: the calibration was subtracting a curve of the wrong shape.  One
+    scalar fixes it, and the residual drops by four to five orders of
+    magnitude.
+
+    So the two terms have different jobs and neither replaces the other: the
+    log bands are the log density a Gaussian field really has, ``a / sigma`` is
+    the parameterisation's own drift.
 
     Everything here is **per cell**, so a level's contribution to the total is
     ``A * n * k = D * k``: the offset scales with the scene and the parameters
@@ -679,6 +716,7 @@ class SigmaOffset(eqx.Module):
     loss, which cannot see them. ``calibrate_offsets`` fits them.
     """
 
+    a: Float[Array, ""]
     b0: Float[Array, ""]
     w: Float[Array, " j"]
     log_q: Float[Array, " j"]
@@ -686,6 +724,7 @@ class SigmaOffset(eqx.Module):
     def __init__(self, n_bands: int = 2, var: float = 1.0):
         if n_bands < 1:
             raise ValueError(f"n_bands must be >= 1, got {n_bands}")
+        self.a = jnp.zeros(())
         self.b0 = jnp.zeros(())
         self.w = jnp.full((n_bands,), 0.5 / n_bands)
         # Spread across the spectrum, not stacked: two bands initialised at the
@@ -696,7 +735,7 @@ class SigmaOffset(eqx.Module):
 
     def __call__(self, sigma: Float[Array, ""]) -> Float[Array, ""]:
         sigma = jnp.asarray(sigma)
-        return self.b0 + jnp.sum(
+        return self.a / sigma + self.b0 + jnp.sum(
             self.w * jnp.log(jnp.exp(self.log_q) + sigma**2))
 
 
@@ -708,7 +747,12 @@ class NCSNppEncoderEnergy(EnergyModel):
     ``skip_rescale``, ``progressive_input`` -- then a scalar instead of an
     upsampling path.  Measured against ``NCSNppEnergy`` at ``nf=32,
     ch_mult=(1,2,4,4)`` on 128 px: 2.79M parameters against 7.20M, and a score
-    for 9.96 GFLOP against 42.34, a **4.25x** saving.  The decoder is 77% of
+    for 9.96 GFLOP against 42.34, a **4.25x** saving.  The ratio belongs to the
+    architecture rather than to that shape: at ``(1,2,2,4,4)`` it is 7.88
+    against 32.48, **4.12x**.  Those are the bare pyramid against the U-Net
+    as the reference builds it; the context stream below gives some of it
+    back, by an amount ``context_blocks`` sets, and the U-Net's upsampling
+    blocks have since been narrowed (see ``NCSNpp``).  The decoder is 77% of
     the U-Net rather than half, because its levels run ``num_blocks + 1``
     blocks against ``num_blocks`` and each takes a concatenated skip, so twice
     the input channels.
@@ -729,6 +773,50 @@ class NCSNppEncoderEnergy(EnergyModel):
     already complete on its own, so the total is a scalar and the score is
     still an exact gradient.  It is the same construction ``ConvEnergyNet``
     used across dilations, moved across resolutions.
+
+    **Context comes back up, and the taps read it.**  The pyramid alone is an
+    additive model across scales.  The finest tap sees an 11 px window through
+    five convolutions and nothing else; the coarse taps have the context and
+    not the resolution; and what they know reaches the fine-scale score only
+    through the adjoint of the trunk.  No term computes on fine detail *given*
+    context, which is what the U-Net spends its decoder on.  So after the
+    bottleneck a stream runs back up -- a 1x1 on the coarser grid, an
+    upsample, an add onto that level's trunk features -- and each tap reads
+    the sum instead of the trunk.  ``context_blocks`` is how many residual
+    blocks run on the sum first.  Per score at ``ch_mult = (1, 2, 2, 4, 4)``
+    on 128 px, off XLA's cost analysis, the U-Net row with the reference's
+    upsampling blocks (27.29 and 81.47 with ``NCSNpp``'s narrowed ones)::
+
+        context_blocks      params   score GFLOP   step GFLOP
+        (no stream)      3,093,258          7.88        23.02
+        0                3,140,778          7.91        23.48
+        1                3,952,650         11.13        33.13
+        2                4,764,522         14.38        42.87
+        NCSNppEnergy     8,003,685         32.09        95.84
+
+    At 0 the stream is free, and context meets detail in exactly one place:
+    the tap's own GroupNorm and activation.  At 1 it is a thin decoder -- one
+    block per level on an *added* skip, against the U-Net's three on a
+    concatenated one -- for 1.41x the bare pyramid and still 2.9x under the
+    U-Net.  **Neither has been trained to convergence.**  What motivates them
+    is that the U-Net energy trains in a small fraction of the steps the bare
+    pyramid needs, and the decoder is the only thing that separates the two.
+
+    **Where the energy is read is ``progressive``, the U-Net's own switch.**
+    ``"output_skip"`` keeps a tap on every level and the bottleneck, each now
+    reading fused features.  That is not a leftover from the bare pyramid: it
+    is what the U-Net does under the same setting, where each decoder level
+    emits a map that is upsampled and added to the next -- and the sum of an
+    upsampled map *is* the area-weighted sum of the coarse one.  ``"none"``
+    reads the finest level alone, one full-resolution map summed once, which
+    is an ordinary U-Net's single head; everything coarser then reaches the
+    energy only through the stream.  Without the stream that form is the
+    bottleneck-only failure above turned upside down, so it is the stream
+    that makes it available at all.
+
+    The stream is still one scalar's worth of computation, so the score stays
+    an exact gradient, and it resamples by the same factors the trunk does,
+    so the grid stays free.
 
     **Area weighting.**  A cell at level ``l`` stands for ``4 ** l`` pixels, so
     its map value is a density and the level's sum is weighted by that area.
@@ -752,8 +840,10 @@ class NCSNppEncoderEnergy(EnergyModel):
     mid_block2: ResnetBlockBigGANpp
     level_norms: tuple[eqx.nn.GroupNorm, ...]
     level_convs: tuple[eqx.nn.Conv2d, ...]
-    head_norm: eqx.nn.GroupNorm
-    head_conv: eqx.nn.Conv2d
+    context_convs: tuple[eqx.nn.Conv2d, ...]
+    context_blocks: tuple[tuple[ResnetBlockBigGANpp, ...], ...]
+    head_norm: eqx.nn.GroupNorm | None
+    head_conv: eqx.nn.Conv2d | None
     offsets: tuple[SigmaOffset, ...]
     config: NCSNppConfig = eqx.field(static=True)
     log_sigma_min: float = eqx.field(static=True)
@@ -798,9 +888,13 @@ class NCSNppEncoderEnergy(EnergyModel):
                 fir_kernel=config.fir_kernel, skip_rescale=config.skip_rescale,
                 init_scale=config.init_scale, key=next_key(), **kw)
 
+        # Which levels the energy is read from.  "output_skip" is every
+        # level and the bottleneck; "none" is the finest alone, which the
+        # context stream has by then filled with everything coarser.
+        pyramid = config.progressive == "output_skip"
         self.conv_in = _conv(config.in_channels, nf, 3, key=next_key())
         ch = nf
-        down, norms, convs = [], [], []
+        down, norms, convs, widths = [], [], [], []
         for level in range(n_levels):
             blocks = []
             for _ in range(config.num_blocks):
@@ -808,8 +902,10 @@ class NCSNppEncoderEnergy(EnergyModel):
                 ch = nf * mult[level]
             # The tap: read off the trunk, do not divert it.  `h` carries on
             # into the downsample unchanged.
-            norms.append(_group_norm(ch))
-            convs.append(_conv(ch, 1, 3, 1.0, key=next_key()))
+            if pyramid or level == 0:
+                norms.append(_group_norm(ch))
+                convs.append(_conv(ch, 1, 3, 1.0, key=next_key()))
+            widths.append(ch)
             resample = combine = None
             if level != n_levels - 1:
                 resample = block(ch, None, down=True)
@@ -829,13 +925,33 @@ class NCSNppEncoderEnergy(EnergyModel):
         self.mid_block2 = block(ch, None)
         # init_scale 1, not 1e-2: as in NCSNpp's out_conv, this is a sole path
         # to the output and starting it near zero starts the score at zero.
-        self.head_norm = _group_norm(ch)
-        self.head_conv = _conv(ch, 1, 3, 1.0, key=next_key())
+        self.head_norm = _group_norm(ch) if pyramid else None
+        self.head_conv = (_conv(ch, 1, 3, 1.0, key=next_key())
+                          if pyramid else None)
+
+        # -- context, coarse to fine ---------------------------------------
+        # One 1x1 per level, taking whatever is above it to this level's
+        # width.  It runs on the *coarser* grid, before the upsample, where
+        # it costs a quarter of what it would after.  Small init, like every
+        # other branch that joins a trunk here: the taps start out reading
+        # their own level and learn how much of the rest to let in.
+        context, above = [], ch
+        for level in reversed(range(n_levels)):
+            width = widths[level]
+            context.append((
+                _conv(above, width, 1, config.init_scale, key=next_key()),
+                tuple(block(width, None)
+                      for _ in range(config.context_blocks)),
+            ))
+            above = width
+        context.reverse()                     # stored finest first, like the taps
+        self.context_convs = tuple(c for c, _ in context)
+        self.context_blocks = tuple(b for _, b in context)
 
         var = self.data_std**2 if self.data_std else 1.0
         self.offsets = tuple(
             SigmaOffset(config.n_offset_bands, var)
-            for _ in range(n_levels + 1))     # one per tap, plus the bottleneck
+            for _ in range(len(convs) + pyramid))  # per tap, plus the bottleneck
 
     # -- forward -----------------------------------------------------------
 
@@ -846,7 +962,9 @@ class NCSNppEncoderEnergy(EnergyModel):
     def energy_maps(
         self, x: Float[Array, "c h w"], sigma: Float[Array, ""]
     ) -> tuple[Float[Array, "1 e e"], ...]:
-        """Every level's per-cell energy map, finest first, bottleneck last.
+        """Every tap's per-cell energy map, finest first, bottleneck last.
+
+        One map, the full-resolution one, under ``progressive="none"``.
 
         The diagnostic view, and what ``calibrate_offsets`` measures.
         """
@@ -856,13 +974,11 @@ class NCSNppEncoderEnergy(EnergyModel):
         raw = x - self.input_offset
         h = self.conv_in(raw)
         down_x = raw
-        maps = []
-        for i, level in enumerate(self.down_levels):
+        trunk = []
+        for level in self.down_levels:
             for blk in level.blocks:
                 h = blk(h, temb)
-            maps.append(energy_map(
-                self.level_convs[i](self.act(self.level_norms[i](h))),
-                sigma, self.config.energy_form, self.data_std))
+            trunk.append(h)
             if level.down is not None:
                 h = level.down(h, temb)
                 if level.combine is not None:
@@ -872,10 +988,30 @@ class NCSNppEncoderEnergy(EnergyModel):
         if self.mid_attn is not None:
             h = self.mid_attn(h)
         h = self.mid_block2(h, temb)
-        maps.append(energy_map(
+        bottleneck = () if self.head_conv is None else (energy_map(
             self.head_conv(self.act(self.head_norm(h))),
-            sigma, self.config.energy_form, self.data_std))
-        return tuple(maps)
+            sigma, self.config.energy_form, self.data_std),)
+
+        # Back up, coarse to fine.  `context` is everything above the level
+        # being read: the bottleneck first, then each level's own fused
+        # features handed on to the next one down.
+        maps, context, last = [], h, len(trunk) - 1
+        for i in range(last, -1, -1):
+            context = self.context_convs[i](context)
+            if i != last:                     # the coarsest shares its grid
+                context = (fir_upsample(context, self.config.fir_kernel)
+                           if self.config.fir else naive_upsample(context))
+            context = trunk[i] + context
+            if self.config.skip_rescale:
+                context = context / SQRT2
+            for blk in self.context_blocks[i]:
+                context = blk(context, temb)
+            if i < len(self.level_convs):     # all of them, or only the finest
+                maps.append(energy_map(
+                    self.level_convs[i](
+                        self.act(self.level_norms[i](context))),
+                    sigma, self.config.energy_form, self.data_std))
+        return (*reversed(maps), *bottleneck)
 
     def __call__(
         self, x: Float[Array, "c h w"], sigma: Float[Array, ""],
@@ -918,11 +1054,15 @@ class NCSNppEncoderEnergy(EnergyModel):
             f"({grid * config.patch.pool_factor} native); attention "
             f"{'at the bottleneck' if self.config.attention else 'off'}, "
             f"no decoder",
-            f"  energy summed over {len(res) + 1} area-weighted taps by "
+            f"  context stream back up: 1x1 + upsample + add into every "
+            f"tap, {self.config.context_blocks} block(s) per level after "
+            f"the add",
+            f"  energy summed over {len(self.offsets)} area-weighted "
+            f"tap(s) by "
             f"'{form}', host free to move {config.patch.shift_note}",
-            f"  per-level offsets: {self.config.n_offset_bands} bands of "
-            f"b0 + sum_j w_j log(q_j + sigma^2); fit by calibrate_offsets, "
-            f"not by the loss",
+            f"  per-level offsets: a/sigma + b0 + "
+            f"{self.config.n_offset_bands} bands of w_j log(q_j + sigma^2); "
+            f"fit by calibrate_offsets, not by the loss",
             "  score is -grad_x E, so a training step is a gradient of a "
             "gradient -- but of the encoder only",
         ])
@@ -934,6 +1074,8 @@ class NCSNppEncoderEnergy(EnergyModel):
             "ch_mult": list(self.config.ch_mult),
             "num_blocks": self.config.num_blocks,
             "attention": self.config.attention,
+            "context_blocks": self.config.context_blocks,
+            "progressive": self.config.progressive,
             "energy_form": self.config.energy_form,
             "n_offset_bands": self.config.n_offset_bands,
             "data_std": self.data_std,
@@ -942,25 +1084,39 @@ class NCSNppEncoderEnergy(EnergyModel):
 
 
 @eqx.filter_jit
-def _fit_bands(params, sigmas, target, n_steps=2000, lr=5e-2):
-    """Least squares for ``b0 + sum_j w_j log(q_j + sigma^2)`` against ``target``.
+def _fit_offset(log_q, sigmas, target, n_steps=600, lr=1e-1):
+    """Least squares for ``a / sigma + b0 + sum_j w_j log(q_j + sigma^2)``.
 
-    Adam inside a ``fori_loop`` rather than Levenberg-Marquardt: no scipy
-    dependency, and jitted so this is cheap enough to run at every checkpoint
-    instead of once at the end.  ``n_bands`` comes from the parameter shape, so
-    it is static without being an argument.
+    **Variable projection**, not plain Adam on everything.  The model is linear
+    in ``(a, b0, w)`` once the band powers are fixed, so those three are solved
+    exactly by ``lstsq`` at every step and the optimiser only has to move
+    ``log_q`` -- which matters because ``a`` is the drift and the drift has no
+    natural scale.  A trained encoder's can be in the hundreds or the
+    thousands, and a fixed-step optimiser starting from zero cannot cross that
+    in any sane number of steps: it was the old fit's silent failure mode even
+    before the term existed to fit.  Here the scale is irrelevant, and the fit
+    lands at float32's own precision -- relative residual 2e-7 whether the
+    drift is 6 or 6,000.
+
+    Adam inside a ``fori_loop`` rather than Levenberg-Marquardt, as before: no
+    scipy dependency, and jitted so this is cheap enough to run at every
+    checkpoint.  ``lstsq`` stays finite on a rank-deficient design -- two bands
+    started at the same power, or a target so flat that every log column is the
+    intercept -- which is checked, because the gradient of an SVD is where that
+    would otherwise bite.
+
+    Returns ``(a, b0, w, log_q)``.
     """
     import optax
 
-    n_bands = (params.shape[0] - 1) // 2
+    def solve(log_q):
+        cols = [1.0 / sigmas, jnp.ones_like(sigmas)]
+        cols += [jnp.log(q + sigmas**2) for q in jnp.exp(log_q)]
+        design = jnp.stack(cols, axis=1)
+        coef = jnp.linalg.lstsq(design, target)[0]
+        return coef, design @ coef
 
-    def predict(p):
-        b0, w, log_q = p[0], p[1:1 + n_bands], p[1 + n_bands:]
-        return b0 + jnp.sum(
-            w[:, None] * jnp.log(jnp.exp(log_q)[:, None] + sigmas[None, :] ** 2),
-            axis=0)
-
-    loss = lambda p: jnp.mean((predict(p) - target) ** 2)
+    loss = lambda lq: jnp.mean((solve(lq)[1] - target) ** 2)
     tx = optax.adam(lr)
 
     def body(_, carry):
@@ -968,8 +1124,9 @@ def _fit_bands(params, sigmas, target, n_steps=2000, lr=5e-2):
         upd, state = tx.update(jax.grad(loss)(p), state, p)
         return optax.apply_updates(p, upd), state
 
-    out, _ = jax.lax.fori_loop(0, n_steps, body, (params, tx.init(params)))
-    return out
+    log_q, _ = jax.lax.fori_loop(0, n_steps, body, (log_q, tx.init(log_q)))
+    coef, _ = solve(log_q)
+    return coef[0], coef[1], coef[2:], log_q
 
 
 def calibrate_offsets(
@@ -990,7 +1147,10 @@ def calibrate_offsets(
     would sit at their initialisation forever.
 
     What it fits is the mean cell of each level's map at each noise level,
-    which is what makes the level's sum small.  Returns a new model; the
+    which is what makes the level's sum small.  The family has to include the
+    ``a / sigma`` drift that ``energy_form='sum'`` generates or the fit is 2%
+    out at every scale and the leftover, times ``D``, is the energy running
+    away as ``sigma -> 0``; see ``SigmaOffset``.  Returns a new model; the
     original is unchanged.
 
     Cheap enough for every checkpoint: ``n_sigma`` batched forwards and a
@@ -1016,13 +1176,9 @@ def calibrate_offsets(
 
     fitted = []
     for level, offset in enumerate(model.offsets):
-        params = jnp.concatenate(
-            [jnp.atleast_1d(offset.b0), offset.w, offset.log_q])
-        got = _fit_bands(params, sigmas, rows[:, level])
-        n_bands = len(offset.w)
+        got = _fit_offset(offset.log_q, sigmas, rows[:, level])
         fitted.append(eqx.tree_at(
-            lambda o: (o.b0, o.w, o.log_q), offset,
-            (got[0], got[1:1 + n_bands], got[1 + n_bands:])))
+            lambda o: (o.a, o.b0, o.w, o.log_q), offset, got))
     return eqx.tree_at(lambda m: m.offsets, model, tuple(fitted))
 
 

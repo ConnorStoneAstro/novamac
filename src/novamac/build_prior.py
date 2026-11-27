@@ -14,11 +14,14 @@ def training_floor(prior):
     floor the prior's training images were softened with (floor_sigma times
     the pooled sky noise, which is softening / softening_sigma; the midpoint
     of the per-stamp range for a checkpoint that drew one), the pedestal the
-    floor bends over to (the floor itself for a checkpoint from before the
-    two were separated) and where zero flux lands, soften(0, floor,
-    pedestal), i.e. exp(the net's input offset). A prior trained without a
-    floor gives (0, 0, s log 2). The initial scene goes through this map so
-    its sky sits where the prior's training skies did.
+    floor bends over to (transform.floor_pedestal; the floor itself when the
+    config has no such key or a null one: checkpoints from before the two
+    were separated and from after the pedestal was removed again) and where
+    zero flux lands, soften(0, floor, pedestal), i.e. exp(the net's input
+    offset). A prior trained without a floor gives (0, 0, s log 2). The
+    initial scene goes through this map so its sky sits where the prior's
+    training skies did. (prior.pedestal is not this: the loader sets it to 0
+    when the map bends over to the floor, because Prior.to_x applies no floor.)
     """
     tr = dict(prior.config.get("transform", {}))
     s = float(prior.transform.softening)
@@ -28,7 +31,8 @@ def training_floor(prior):
         k = 0.5 * (float(tr.get("floor_sigma_lo") or 0.0) + float(tr.get("floor_sigma_hi") or 0.0))
     ss = float(tr.get("softening_sigma") or 0.0)
     floor = k * s / ss if (k > 0 and ss > 0) else 0.0
-    pedestal = float(getattr(prior, "pedestal", floor)) if floor > 0 else 0.0
+    given = tr.get("floor_pedestal")
+    pedestal = (floor if given is None else float(given)) if floor > 0 else 0.0
     sky = float(prior.transform.soften(np.zeros(()), floor, pedestal))
     return floor, pedestal, sky
 
