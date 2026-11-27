@@ -32,30 +32,46 @@ def start_time(sde, sigma_start):
     return t
 
 
+def plateau_lengths(plateau_at, plateau_steps):
+    """(fractions of t_start in anneal order, highest first; steps per plateau)
+    from plateau_at (a number or a sequence) and plateau_steps (one number
+    for every plateau, or one per plateau in anneal order). Both empty
+    without plateaus (no plateau_steps above 0)."""
+    steps = np.atleast_1d(np.asarray(plateau_steps, dtype=int))
+    if not np.any(steps > 0):
+        return np.zeros(0), np.zeros(0, dtype=int)
+    fractions = [] if plateau_at is None else np.atleast_1d(np.asarray(plateau_at, dtype=float))
+    if len(fractions) == 0 or np.any((fractions <= 0.0) | (fractions > 1.0)):
+        raise ValueError(f"plateau_at={plateau_at} must be fractions of t_start in (0, 1] when plateau_steps > 0")
+    fractions = np.asarray(sorted(set(fractions.tolist()), reverse=True))  # highest t first: anneal order
+    if len(steps) not in (1, len(fractions)) or np.any(steps < 0):
+        raise ValueError(f"plateau_steps={plateau_steps} must be one number or one non-negative number per plateau ({len(fractions)})")
+    return fractions, np.broadcast_to(steps, fractions.shape).copy()
+
+
 def build_schedule(t_start, warmup_steps, anneal_steps, hold_steps, plateau_at=None, plateau_steps=0):
     """The diffusion time per step: warmup_steps at t_start, linear to 0
     over anneal_steps, hold at 0. With plateau_steps > 0 the anneal pauses
-    for plateau_steps steps at each of the fractions of t_start in plateau_at
-    (a number or a sequence): each pause sits right after the first anneal
-    step whose t is <= that fraction times t_start, so the anneal phase is
-    anneal_steps + plateau_steps * len(plateau_at) long. Returns (t per step,
+    at each of the fractions of t_start in plateau_at (a number or a
+    sequence) for plateau_steps steps (one number, or one per plateau in
+    anneal order, highest t first): each pause sits right after the first
+    anneal step whose t is <= that fraction times t_start, so the anneal
+    phase is anneal_steps + the plateaus' total long. Returns (t per step,
     the plateaus' first steps as an int array, empty without plateaus)."""
     anneal = t_start * (1.0 - np.arange(1, anneal_steps + 1) / anneal_steps)
     starts = []
-    if plateau_steps > 0:
-        fractions = [] if plateau_at is None else np.atleast_1d(np.asarray(plateau_at, dtype=float))
-        if len(fractions) == 0 or np.any((fractions <= 0.0) | (fractions > 1.0)):
-            raise ValueError(f"plateau_at={plateau_at} must be fractions of t_start in (0, 1] when plateau_steps > 0")
-        pieces, k0 = [], 0
-        for frac in sorted(set(fractions.tolist()), reverse=True):  # highest t first: anneal order
+    fractions, lengths = plateau_lengths(plateau_at, plateau_steps)
+    if len(fractions):
+        pieces, k0, paused = [], 0, 0
+        for frac, n in zip(fractions, lengths):
             # the first anneal step at or below the fraction, with a tolerance so a
             # fraction that lands exactly on a step (k/17 with 4352 steps) is not
             # pushed one step late by rounding, which would break the whole-chunk
             # ramps of ramp_predictor_only
             k = int(np.argmax(anneal <= frac * t_start * (1.0 + 1e-9)))
-            starts.append(warmup_steps + k + 1 + plateau_steps * len(starts))
-            pieces += [anneal[k0 : k + 1], np.full(plateau_steps, anneal[k])]
-            k0 = k + 1
+            starts.append(warmup_steps + k + 1 + paused)
+            pieces += [anneal[k0 : k + 1], np.full(n, anneal[k])]
+            k0, paused = k + 1, paused + int(n)
         anneal = np.concatenate(pieces + [anneal[k0:]])
     return np.concatenate([np.full(warmup_steps, t_start), anneal, np.zeros(hold_steps)]), np.asarray(starts, dtype=int)
 

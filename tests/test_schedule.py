@@ -119,3 +119,18 @@ def test_default_schedule_has_whole_chunk_ramps_and_plateaus():
     ramping = ts < ts_prev
     expected_pred = [ramping[s0:s1].all() and ts_prev[s0] <= Novamac.ramp_predictor_below for s0, s1 in bounds]
     assert np.array_equal(pred, expected_pred) and pred.sum() > 0
+
+
+def test_plateaus_can_have_their_own_lengths():
+    """plateau_steps as a sequence: one length per plateau in anneal order
+    (highest t first), whatever the order plateau_at is given in."""
+    ts, starts = build_schedule(1.0, 8, 32, 8, plateau_at=[0.25, 0.75, 0.5], plateau_steps=[8, 8, 16])
+    assert len(ts) == 8 + 32 + 32 + 8
+    assert list(starts) == [8 + 8, 8 + 16 + 8, 8 + 24 + 16]
+    for p0, n, frac in zip(starts, (8, 8, 16), (0.75, 0.5, 0.25)):
+        assert np.all(ts[p0 : p0 + n] == ts[p0 - 1]) and np.isclose(ts[p0], frac) and ts[p0 + n] < ts[p0]
+    same, same_starts = build_schedule(1.0, 8, 32, 8, plateau_at=[0.75, 0.5, 0.25], plateau_steps=[16, 16, 16])
+    ref, ref_starts = build_schedule(1.0, 8, 32, 8, plateau_at=[0.75, 0.5, 0.25], plateau_steps=16)
+    assert np.array_equal(same, ref) and np.array_equal(same_starts, ref_starts)
+    with pytest.raises(ValueError):
+        build_schedule(1.0, 8, 32, 8, plateau_at=[0.75, 0.5, 0.25], plateau_steps=[16, 16])

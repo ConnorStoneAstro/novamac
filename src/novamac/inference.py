@@ -116,6 +116,7 @@ from .sampler import (
     flat_data_weight,
     linear_coordinates,
     parameter_blocks,
+    plateau_lengths,
     ramp_chunks,
     save_chain_states,
     setup_inverse_mass,
@@ -156,7 +157,11 @@ class Novamac:
     # region, then exploration), so the steps go to the plateaus rather than
     # to a gentler anneal.
     plateau_at = (0.8, 0.6, 0.4, 0.2)
-    plateau_steps = 1024  # steps at each fixed t inside the anneal; the anneal phase is anneal_steps + plateau_steps * (number of plateaus) long
+    # steps at each fixed t inside the anneal: one number for every plateau, or
+    # one per plateau in anneal order (highest t first; the hotter plateaus
+    # sample a smoother density and may be shorter). The anneal phase is
+    # anneal_steps + the plateaus' total long.
+    plateau_steps = 1024
     hold_steps = 1536  # at t = 0: HMC at the true posterior; hold_adapt_chunks of adaptation, then 512 steps of draws
     # The step sizes keep adapting for this many chunks of the hold (the cut at
     # the hold start is a guess) and are then frozen, chain restarts stop, and
@@ -704,12 +709,12 @@ class Novamac:
     @property
     def n_plateaus(self):
         """Number of plateaus in the anneal."""
-        return len(np.atleast_1d(self.plateau_at)) if self.plateau_steps > 0 else 0
+        return len(plateau_lengths(self.plateau_at, self.plateau_steps)[1])
 
     @property
     def anneal_total(self):
         """Length of the anneal phase: anneal_steps plus the plateaus."""
-        return self.anneal_steps + self.plateau_steps * self.n_plateaus
+        return self.anneal_steps + int(plateau_lengths(self.plateau_at, self.plateau_steps)[1].sum())
 
     @property
     def n_images(self):
@@ -1238,7 +1243,7 @@ class Novamac:
             "num_chains": C,
             "warmup_steps": self.warmup_steps,
             "anneal_steps": self.anneal_total,  # the anneal phase as run, plateau included (plots, diagnostics)
-            "plateau_steps": self.plateau_steps,
+            "plateau_steps": plateau_lengths(self.plateau_at, self.plateau_steps)[1],  # steps per plateau, in anneal order
             "plateau_step": plateau_starts,  # first step of each plateau (empty without plateaus)
             "plateau_t": ts[plateau_starts],
             "hold_steps": self.hold_steps,
@@ -1487,8 +1492,8 @@ class Novamac:
         log(
             f"schedule: {self.warmup_steps} warmup + {self.anneal_steps} anneal + {self.hold_steps} hold = {total} steps in {n_chunks} chunks"
             + (
-                f"; the anneal pauses for {self.plateau_steps} steps at t="
-                + ", ".join(f"{ts[p]:.3f} (step {p})" for p in plateau_starts)
+                "; the anneal pauses at t="
+                + ", ".join(f"{ts[p]:.3f} (step {p}, {n} steps)" for p, n in zip(plateau_starts, trace["plateau_steps"]))
                 if len(plateau_starts)
                 else ""
             )

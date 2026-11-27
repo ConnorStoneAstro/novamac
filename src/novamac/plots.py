@@ -91,11 +91,12 @@ def phase_marks(trace):
     """(step, label) of the schedule's phase boundaries."""
     warmup, anneal = int(trace["warmup_steps"]), int(trace["anneal_steps"])
     marks = [(warmup, "anneal start"), (warmup + anneal, "hold (t=0)")]
-    n_plateau = int(trace.get("plateau_steps", 0))
-    if n_plateau > 0:
-        for p0, t in zip(np.atleast_1d(trace["plateau_step"]).astype(int), np.atleast_1d(trace["plateau_t"])):
+    starts = np.atleast_1d(trace["plateau_step"]).astype(int) if "plateau_step" in trace else np.zeros(0, dtype=int)
+    lengths = np.atleast_1d(np.asarray(trace.get("plateau_steps", 0), dtype=int))  # one number (older traces) or one per plateau
+    if len(starts) and np.any(lengths > 0):
+        for p0, t, n in zip(starts, np.atleast_1d(trace["plateau_t"]), np.broadcast_to(lengths, starts.shape)):
             if p0 >= 0:
-                marks += [(p0, f"plateau (t={float(t):.2f})"), (p0 + n_plateau, "anneal resumes")]
+                marks += [(p0, f"plateau (t={float(t):.2f})"), (p0 + int(n), "anneal resumes")]
     if "draws_from_step" in trace and int(trace["draws_from_step"]) > warmup + anneal:
         marks.append((int(trace["draws_from_step"]), "kernels fixed: draws"))
     if int(trace.get("likelihood_on_step", 0)) > 0:
