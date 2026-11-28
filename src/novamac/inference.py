@@ -107,7 +107,7 @@ from .init_scene import (
     prepare_initial_scene,
 )
 from .psf import fit_moffat_psfs
-from .products import RunFiles
+from .products import RunFiles, likelihood_flux_moments
 from .sampler import (
     accept_copy,
     build_schedule,
@@ -481,7 +481,6 @@ class Novamac:
     prior_widths = {
         "wcs": 0.02,  # arcsec; None = one data pixel
         "ps_position": 0.2,  # arcsec; a data pixel: the input position is at least that good
-        "logflux": 3.0,  # natural log of the point source flux
         "psf_n": 0.2,
         "psf_Rd": 0.1,  # relative
         "psf_q": 0.05,
@@ -799,7 +798,7 @@ class Novamac:
     def _estimate_fluxes(self, model):
         """The initial point-source fluxes per source and image (see
         init_flux_method); epochs without a detection start positive (the
-        centre of the log-flux prior). Templates get 1 (their flux is fixed
+        model's fluxes are positive). Templates get 1 (their flux is fixed
         at zero by the template indicator)."""
         if self.init_flux_method == "difference":
             return self._difference_fluxes()
@@ -1175,10 +1174,10 @@ class Novamac:
                 f"linear Gibbs refresh once per chunk on {n_sky} sky levels + {n_flux} point source fluxes (released coordinates only)"
             )
         if np.any(flat):
-            # no likelihood and no prior curvature (template-image fluxes): frozen for good
+            # nothing constrains them (template-image fluxes, a transient epoch without a usable pixel): frozen for good
             t_release[flat] = -np.inf
             log(
-                f"{int(np.sum(flat))} coordinates have neither likelihood nor prior curvature and stay frozen"
+                f"{int(np.sum(flat))} coordinates are constrained by neither the likelihood nor a proper prior and stay frozen"
             )
         log(
             f"scene curvature (analytic Gauss-Newton in log I): max {np.max(gn_curv[scene_idx]):.3g}, "
@@ -1840,6 +1839,12 @@ class Novamac:
     def load_trace(self):
         """The trace of the run on disk (products.py)."""
         return self.files.load_trace()
+
+    def likelihood_fluxes(self, reweight=True):
+        """The likelihood-only fluxes of the run (products.likelihood_flux_moments):
+        {"mean", "std"} (P, N), unbiased and free to be negative, next to the
+        posterior of the positive model flux in the chain file."""
+        return likelihood_flux_moments(self.load_trace(), reweight=reweight)
 
     def plot_all(self, raise_errors=False):
         """Every figure (plots.py) from the products on disk."""

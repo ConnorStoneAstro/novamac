@@ -246,28 +246,61 @@ def test_broadening_is_zero_at_t0():
     assert float(broaden(0.3)) > 0.0
 
 
-def test_linear_gibbs_ridge_term_keeps_the_weak_coordinate_exact():
-    """Precisions 1e6 and 1: the ridge (1e-6 x the mean diagonal) would
-    tighten the weak coordinate's proposal by a quarter; the acceptance
-    ratio carries the matching term, so the draws keep the exact variance."""
-    K = 2
-    a = jnp.asarray([1000.0, 1.0])
-    y = jnp.asarray([500.0, 0.7])
+def test_linear_gibbs_ridge_is_per_coordinate():
+    """Precisions 1e-5 and 1e6 on the free coordinates beside a frozen one
+    (placeholder 1 on the diagonal): the ridge is 1e-6 x each coordinate's
+    own precision, so the reported conditional is the likelihood's for both
+    (a ridge of 1e-6 x the mean diagonal pulled the weak one to zero), the
+    frozen coordinate stays put and every refresh is accepted."""
+    K = 3
+    a = jnp.asarray([1000.0, 1.0, 1.0])
+    y = jnp.asarray([500.0, 0.7, 2.0])
+    w = jnp.asarray([1.0, 1e-5, 1.0])
     lin = {
         "idx": np.arange(K), "group": np.arange(K), "image": np.arange(K), "is_log": np.zeros(K, bool),
         "prior_mean": np.zeros(K), "prior_prec": np.zeros(K), "source": np.full(K, -1), "pix_image": np.arange(K), "n_images": K,
     }  # fmt: skip
-    gibbs = make_linear_gibbs_fn(lambda x: a * x, y, jnp.ones(K), lambda t: 0.0 * t, lin, extra_jitter=1e-6)
+    gibbs = make_linear_gibbs_fn(lambda x: a * x, y, w, lambda t: 0.0 * t, lin, extra_jitter=1e-6)
     C = 4000
-    key = jax.random.key(1)
-    x = jnp.zeros((C, K), jnp.float32)
-    for _ in range(40):
-        key, k = jax.random.split(key)
-        x, frac, _, _ = gibbs(jax.random.split(k, C), x, 0.0, jnp.zeros(K), jnp.ones(K))
+    active = jnp.asarray([1.0, 1.0, 0.0])
+    x0 = jnp.zeros((C, K), jnp.float32).at[:, 2].set(5.0)
+    x, frac, c_mean, c_cov = gibbs(jax.random.split(jax.random.key(1), C), x0, 0.0, jnp.zeros(K), active)
+    assert np.allclose(np.asarray(c_mean)[0, :2], [0.5, 0.7], rtol=1e-4)
+    assert np.allclose(np.diag(np.asarray(c_cov)[0])[:2], [1e-6, 1e5], rtol=1e-4)
     draws = np.asarray(x, np.float64)
-    assert float(np.mean(np.asarray(frac))) > 0.5
-    assert abs(draws[:, 1].mean() - 0.7) < 0.08
-    assert abs(draws[:, 1].var() - 1.0) < 0.1
+    assert np.all(draws[:, 2] == 5.0)
+    assert float(np.mean(np.asarray(frac))) > 0.99
+    assert abs(draws[:, 1].mean() - 0.7) < 4 * np.sqrt(1e5 / C) and abs(draws[:, 1].var() / 1e5 - 1.0) < 0.1
+
+
+def test_linear_gibbs_flat_flux_prior_draws_the_truncated_conditional():
+    """A log coordinate with prior_slope 1 (flat in the physical value): the
+    prior ratio cancels the Jacobian, so every positive proposal is accepted
+    and the draws are the likelihood conditional N(y, 1) truncated at zero,
+    wherever the chain started (here far down the low-flux tail)."""
+    from scipy.stats import truncnorm
+
+    y = jnp.asarray([0.3, 1.5, 6.0])
+    K = 3
+    lin = {
+        "idx": np.arange(K), "group": np.arange(K), "image": np.arange(K), "is_log": np.ones(K, bool),
+        "prior_mean": np.zeros(K), "prior_prec": np.zeros(K), "prior_slope": np.ones(K), "source": np.zeros(K, int),
+        "pix_image": np.arange(K), "n_images": K,
+    }  # fmt: skip
+    gibbs = make_linear_gibbs_fn(lambda x: jnp.exp(x), y, jnp.ones(K), lambda t: 0.0 * t, lin)
+    C = 20000
+    x = jnp.full((C, K), -12.0, jnp.float32)
+    x, frac, c_mean, _ = gibbs(jax.random.split(jax.random.key(2), C), x, 0.0, jnp.zeros(K), jnp.ones(K))
+    assert np.allclose(np.asarray(c_mean)[0], np.asarray(y), rtol=1e-4)
+    moved = np.asarray(x) > -11.0
+    p_pos = 1 - truncnorm.cdf(0, -np.inf, np.inf, loc=np.asarray(y))
+    assert np.allclose(moved.mean(0), p_pos, atol=0.015), "one refresh accepts exactly the positive proposals"
+    flux = np.exp(np.asarray(x, np.float64))
+    for k in range(K):
+        t = truncnorm(-float(y[k]), np.inf, loc=float(y[k]))
+        f = flux[moved[:, k], k]
+        assert abs(f.mean() - t.mean()) < 5 * t.std() / np.sqrt(len(f))
+        assert abs(f.std() / t.std() - 1) < 0.05
 
 
 def test_nuisance_step_trace_describes_the_returned_state(toy):

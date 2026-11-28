@@ -258,21 +258,19 @@ def linear_coordinates(model, frozen):
     physical value (see hmc.make_linear_gibbs_fn): every image's sky level
     (group 0, identity transform, no prior) and every non-template image's
     point source flux for each source p (group p + 1, log transform, the
-    Gaussian prior of build_prior on log flux). `frozen` marks coordinates
-    that never move (template fluxes); they are left out.
+    flat-in-flux prior of build_prior: slope 1 in ln flux). `frozen` marks
+    coordinates that never move (template fluxes); they are left out.
     """
     entries = flat_index(model)
     sky = model.models.sky_batch_model.model
     P = model.meta.shapes["P"]
     N = len(model.target.images)
     H, W = np.asarray(model.target.images[0].data).shape[-2:]
-    log_flux0 = np.log(np.asarray(model.meta.ps_flux0, dtype=np.float64))
-    w = float(model.meta.prior_widths["logflux"])
     params = {id(sky.I0): (0, False, None)}
     for p in range(P):
         ps = model.models[f"ps_batch_model_{p}"].model
         params[id(ps.flux.allflux)] = (p + 1, True, p)
-    idx, group, image, is_log, mean, prec, source = [], [], [], [], [], [], []
+    idx, group, image, is_log, source = [], [], [], [], []
     for i, (param, ix) in enumerate(entries):
         if id(param) not in params or frozen[i]:
             continue
@@ -283,15 +281,10 @@ def linear_coordinates(model, frozen):
         image.append(n)
         is_log.append(lg)
         source.append(-1 if src is None else src)
-        if lg:
-            mean.append(float(np.broadcast_to(log_flux0[src], (N,))[n]) if log_flux0.ndim else float(log_flux0))
-            prec.append(1.0 / w**2)
-        else:
-            mean.append(0.0)
-            prec.append(0.0)
     return {
         "idx": np.array(idx, dtype=int), "group": np.array(group, dtype=int), "image": np.array(image, dtype=int),
-        "is_log": np.array(is_log, dtype=bool), "prior_mean": np.array(mean), "prior_prec": np.array(prec),
+        "is_log": np.array(is_log, dtype=bool), "prior_mean": np.zeros(len(idx)), "prior_prec": np.zeros(len(idx)),
+        "prior_slope": np.array(is_log, dtype=float),  # log prior = slope x the unconstrained coordinate: + ln flux
         "source": np.array(source, dtype=int), "pix_image": np.repeat(np.arange(N), int(H) * int(W)), "n_images": N,
     }  # fmt: skip
 
@@ -301,11 +294,15 @@ def linear_coordinates(model, frozen):
 def prior_precision(model, weight, mask):
     """
     Per-coordinate precision of the Gaussian priors in unconstrained space
-    (0 where there is no prior), and a mask of the template-image flux
-    coordinates, which have neither prior nor likelihood and are frozen for
-    good. Also returns the prior-width variances (1 / precision, with the
-    sky's data-only guess 1 / sum(weight)) used as the reference in the
-    release criterion.
+    (0 where there is no prior), and a mask of the point source flux
+    coordinates, whose prior is improper (flat in the flux): they need the
+    likelihood, and those without it (template images, an epoch with no
+    usable pixel) are frozen for good. The flux prior has no curvature in
+    ln flux; its precision here is 1, the scale of the posterior's exp(ln
+    flux) tail below the noise, which caps the mass variance of a faint
+    epoch at 1 e-fold^2. Also returns the prior-width variances (1 /
+    precision, with the sky's data-only guess 1 / sum(weight)) used as the
+    reference in the release criterion.
     """
     widths = model.meta.prior_widths
     sigma_min = float(sampler_sde(model).sigma_min)
@@ -327,20 +324,17 @@ def prior_precision(model, weight, mask):
     }
     for target in model.target.images:
         rules[id(target.crtan)] = (1.0 / widths["wcs"] ** 2, widths["wcs"] ** 2)
-    template_flux_params = set()
+    flux_params = set()
     for p in range(model.meta.shapes["P"]):
         ps = model.models[f"ps_batch_model_{p}"].model
         rules[id(ps.center)] = (1.0 / widths["ps_position"] ** 2, widths["ps_position"] ** 2)
-        rules[id(ps.flux.allflux)] = lambda idx: (
-            (0.0, widths["logflux"] ** 2) if is_template[idx[0] if idx else 0]
-            else (1.0 / widths["logflux"] ** 2, widths["logflux"] ** 2)
-        )  # fmt: skip
-        template_flux_params.add(id(ps.flux.allflux))
+        rules[id(ps.flux.allflux)] = lambda idx: (0.0 if is_template[idx[0] if idx else 0] else 1.0, 1.0)
+        flux_params.add(id(ps.flux.allflux))
 
     entries = flat_index(model)
     precision = np.zeros(len(entries))
     reference = np.ones(len(entries))
-    template_flux = np.zeros(len(entries), dtype=bool)
+    flux = np.zeros(len(entries), dtype=bool)
     unknown = set()
     for i, (param, idx) in enumerate(entries):
         rule = rules.get(id(param))
@@ -348,11 +342,10 @@ def prior_precision(model, weight, mask):
             unknown.add(param.name)
             continue
         precision[i], reference[i] = rule(idx) if callable(rule) else rule
-        if id(param) in template_flux_params and is_template[idx[0] if idx else 0]:
-            template_flux[i] = True
+        flux[i] = id(param) in flux_params
     if unknown:
         log(f"WARNING: no prior rule for {sorted(unknown)}, treated as unconstrained")
-    return precision, reference, template_flux
+    return precision, reference, flux
 
 
 def setup_inverse_mass(model, images, x0, scene_idx, blocks, weight, mask, scene_curvature=None, likelihood=True):
@@ -362,8 +355,9 @@ def setup_inverse_mass(model, images, x0, scene_idx, blocks, weight, mask, scene
     initial state. The scene's curvature is given (`scene_curvature`, one
     value per scene coordinate: the analytic jacobian.SceneJacobian term),
     the blocks are probed with their groups. Coordinates with neither
-    likelihood nor prior curvature (template-image fluxes) are reported and
-    frozen by the caller.
+    likelihood nor prior curvature, and point source fluxes without
+    likelihood curvature (template images, an epoch with no usable pixel:
+    their flat prior alone is improper), are reported and frozen by the caller.
     Returns (inv_mass0, reference variance, flat mask, curvature, prior precision).
     """
     groups = [g for b in blocks for g in b.groups]
@@ -375,11 +369,11 @@ def setup_inverse_mass(model, images, x0, scene_idx, blocks, weight, mask, scene
         curvature[idx] = np.nan_to_num(np.asarray(gauss_newton(x0, jnp.asarray(w, DTYPE)), dtype=np.float64))
         if scene_curvature is not None:
             curvature[scene_idx] = np.nan_to_num(np.asarray(scene_curvature, dtype=np.float64))
-    precision, reference, template_flux = prior_precision(model, weight, mask)
+    precision, reference, flux = prior_precision(model, weight, mask)
     total = np.maximum(curvature, 0.0) + precision
-    flat = total <= 0
+    flat = (total <= 0) | (flux & (curvature <= 0))
     inv_mass0 = np.where(flat, 1.0, 1.0 / np.where(flat, 1.0, total))
-    return inv_mass0, reference, flat | template_flux, curvature, precision
+    return inv_mass0, reference, flat, curvature, precision
 
 
 # Initial step size

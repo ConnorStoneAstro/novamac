@@ -42,7 +42,6 @@ def build_prior(
     host_prior_loc,
     wcs_prior_width: float = 0.3,
     ps_position_prior_width: float = 0.5,
-    logflux_prior_width: float = 2.0,
     psf_n_prior_width: float = 0.5,
     psf_Rd_prior_width: float = 0.2,
     psf_q_prior_width: float = 0.1,
@@ -72,7 +71,10 @@ def build_prior(
         in tangent plane coordinates, in arcseconds (float)
       - ps_position_prior_width: The width of the Gaussian prior on the PS positions
         in tangent plane coordinates, in arcseconds (float)
-      - logflux_prior_width: The width of the Gaussian prior on the log of the pixel fluxes (float)
+      The point source fluxes have a prior that is flat in the flux on flux > 0. The sampler
+      moves in ln(flux), where that prior is exp(ln flux) (the Jacobian), so its log is
+      + ln(flux): no width and no centre. A prior flat in ln(flux) would be 1 / flux in the
+      flux, which piles the posterior of a faint epoch up at zero.
       - scene_scale_prior_width: The width (natural log) of the Gaussian prior on log of the
         scene scale factor, centred on its initial value; broad (3 = a factor of 20 at one
         sigma) so it acts as a soft log-uniform prior. None for no prior (improper flat in log).
@@ -81,7 +83,6 @@ def build_prior(
     P = model.meta.shapes["P"]
     crtan0 = jnp.array(model.meta.crtan0)
     ps_center0 = jnp.array(model.meta.ps_center0)
-    log_flux0 = jnp.log(jnp.array(model.meta.ps_flux0))
     psf_n0 = jnp.array(model.meta.psf_n0)
     psf_Rd0 = jnp.array(model.meta.psf_Rd0)
     psf_q0 = jnp.array(model.meta.psf_q0)
@@ -103,7 +104,6 @@ def build_prior(
     model.meta.prior_widths = {
         "wcs": wcs_prior_width,
         "ps_position": ps_position_prior_width,
-        "logflux": logflux_prior_width,
         "psf_n": psf_n_prior_width,
         "psf_Rd": psf_Rd_prior_width,
         "psf_q": psf_q_prior_width,
@@ -132,14 +132,13 @@ def build_prior(
                 ** 2
             )
 
-            # Prior on point source log fluxes. Template images carry no point
-            # source (flux = allflux * 0), so take the log of `allflux` (always
-            # > 0) and mask with not_template. Using `flux` here would give
-            # log(0) * 0 = nan for every template image.
+            # Prior on point source fluxes: flat in the flux on flux > 0, which
+            # in the sampled coordinate ln(flux) is + ln(flux). Template images
+            # carry no point source (flux = allflux * 0), so take the log of
+            # `allflux` (always > 0) and mask with not_template. Using `flux`
+            # here would give log(0) * 0 = nan for every template image.
             log_allflux = jnp.log(self.models[f"ps_batch_model_{p}"].model.flux.allflux.value)
-            lp = lp - 0.5 * ap.backend.sum(
-                ((log_allflux - log_flux0[p]) / logflux_prior_width) ** 2 * not_template
-            )
+            lp = lp + ap.backend.sum(log_allflux * not_template)
 
         # PSF prior (the PSF params are per image, shape (N,), so sum over images)
         psf = self.models.pixelated_batch_model.model.psf

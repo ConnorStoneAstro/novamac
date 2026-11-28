@@ -53,7 +53,7 @@ from .products import (  # noqa: E402
     collect_fluxes,
     draw_states,
     load_chain_state,
-    proposal_flux_moments,
+    likelihood_flux_moments,
     read_param_history,
     read_scene_history,
     summarize_draws,
@@ -686,12 +686,12 @@ def plot_all(nm, raise_errors=False):
                 f"{mean[p, sn[0]]:.4g} +- {std[p, sn[0]]:.3g} / {mean[p, sn[-1]]:.4g} +- {std[p, sn[-1]]:.3g}")
     else:
         log("no posterior draws saved yet (the hold has not reached the fixed-kernel phase)")
-    proposal = proposal_flux_moments(trace)
-    if proposal is not None:
-        for p in sorted(k for k in proposal if isinstance(k, int)):
-            imgs = sorted(proposal[p])
-            log(f"source {p}: Gibbs proposal (likelihood conditional) flux over {proposal['n_states']} draw chunks, first/last image "
-                f"{proposal[p][imgs[0]][0]:.4g} +- {proposal[p][imgs[0]][1]:.3g} / {proposal[p][imgs[-1]][0]:.4g} +- {proposal[p][imgs[-1]][1]:.3g}")
+    like = likelihood_flux_moments(trace)
+    if like is not None and len(sn):
+        for p in range(like["mean"].shape[0]):
+            log(f"source {p}: likelihood-only flux (no positivity) over {like['n_states']} draw-phase states (effective {like['ess']:.0f}), "
+                f"first/last transient image {like['mean'][p, sn[0]]:.4g} +- {like['std'][p, sn[0]]:.3g} / "
+                f"{like['mean'][p, sn[-1]]:.4g} +- {like['std'][p, sn[-1]]:.3g}")
     attempt("light curve", lambda: plot_lightcurve(nm, fluxes, trace))
     attempt("flux traces", lambda: plot_flux_traces(nm, fluxes, trace))
     attempt("parameter traces", lambda: plot_parameter_traces(nm, trace))

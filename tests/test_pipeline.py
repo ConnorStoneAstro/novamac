@@ -97,6 +97,12 @@ def test_posterior_run_plots_and_diagnostics(tmp_path, prior_dir, synthetic):
     assert np.asarray(trace["renoise_accept"]).shape == (len(rn), s["num_chains"])
     assert np.all(np.isfinite(np.asarray(trace["renoise_log_alpha"])))
     assert np.all(np.isfinite(trace["chunk_logdensity"]))
+    # the likelihood-only fluxes: one per transient epoch, nan on the templates
+    like = nm.likelihood_fluxes()
+    sn = ~np.asarray(nm.is_template, dtype=bool)
+    assert like["mean"].shape == like["std"].shape == (nm.n_sources, nm.n_images)
+    assert np.all(np.isfinite(like["mean"][:, sn])) and np.all(like["std"][:, sn] > 0) and np.all(np.isnan(like["mean"][:, ~sn]))
+    assert 1.0 <= like["ess"] <= like["n_states"] + 1e-6
 
     paths = nm.plot_all(raise_errors=True)
     for what in FIGURES:
@@ -322,3 +328,32 @@ def test_scene_log_lik_matches_the_masked_full_gradient(tmp_path, prior_dir, syn
     assert pix.I.group == 0 and model.dynamic_param_groups == (0, 1)
     assert all(p.group in (0, 1) for p in model.dynamic_params)
     assert float(log_lik(x + 0.01, ev)) == pytest.approx(float(jax.value_and_grad(log_lik)(x + 0.01, ev)[0]))
+
+
+def test_likelihood_flux_moments_reweight_removes_the_positivity_factor():
+    """Two states of one chain, one flux: the mixture's moments, and the
+    weights 1 / Phi(mean / std) that undo the flux > 0 selection of the states."""
+    from scipy.stats import norm
+
+    from novamac.products import likelihood_flux_moments
+
+    m, sd = np.array([-1.0, 2.0]), np.array([1.0, 2.0])
+    cond_mean = np.zeros((3, 1, 2), np.float32)  # (chunks, chains, K): a sky level and the flux
+    cond_mean[1:, 0, 1] = m
+    cond_cov = np.zeros((3, 1, 2, 2), np.float32)
+    cond_cov[:, 0, 0, 0] = 1.0
+    cond_cov[1:, 0, 1, 1] = sd**2
+    cond_cov[0, 0, 1, 1] = 1.0
+    trace = {
+        "cond_mean": cond_mean, "cond_cov": cond_cov, "chunk_step": np.array([8, 16, 24]), "steps_done": 24, "draws_from_step": 16,
+        "lin_source": np.array([-1, 0]), "lin_image": np.array([1, 1]),
+    }  # fmt: skip
+    plain = likelihood_flux_moments(trace, reweight=False)
+    assert plain["n_states"] == 2 and np.isclose(plain["ess"], 2.0)
+    assert np.isclose(plain["mean"][0, 1], m.mean()) and np.isnan(plain["mean"][0, 0])
+    assert np.isclose(plain["std"][0, 1], np.sqrt(np.mean(sd**2) + m.var()))
+    w = 1 / norm.cdf(m / sd)
+    w /= w.sum()
+    out = likelihood_flux_moments(trace)
+    assert np.isclose(out["mean"][0, 1], w @ m) and np.isclose(out["ess"], 1 / np.sum(w**2))
+    assert np.isclose(out["std"][0, 1], np.sqrt(w @ (sd**2 + m**2) - (w @ m) ** 2))

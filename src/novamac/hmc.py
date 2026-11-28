@@ -981,7 +981,9 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
     of every image, or source p's flux in every image), image (which image
     the coordinate belongs to), is_log (True for log-transformed values),
     prior_mean / prior_prec (Gaussian prior in the unconstrained coordinate,
-    precision 0 where there is none); plus pix_image (NHW,), the image index
+    precision 0 where there is none), optionally prior_slope (a term slope x
+    the unconstrained coordinate in the log prior: 1 for a log coordinate
+    whose prior is flat in the physical value); plus pix_image (NHW,), the image index
     of every flattened data pixel, and n_images. The Metropolis-Hastings test
     is made per image (the conditional is block diagonal across images), and
     accepted_fraction is the fraction of images with a released coordinate
@@ -997,12 +999,21 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
     ratio cancels against the proposal exactly, leaving the prior ratio and,
     for log coordinates, the Jacobian prod(c / c') of the change of
     variables, so the move is an exact Metropolis-Hastings step for the
-    target in the unconstrained coordinates. A proposal that sends a flux
-    below zero is rejected for that image only (the model forbids it; for a
-    faint epoch that happens often and must not block the other epochs).
-    A ridge `extra_jitter` x the mean diagonal is added to A so a column
-    without support stays solvable; the proposal then differs from the
-    likelihood conditional by exp(-jitter |c|^2 / 2), and the acceptance
+    target in the unconstrained coordinates. For a flux with the
+    flat-in-flux prior (prior_slope 1) the prior ratio is c' / c and cancels
+    the Jacobian: every positive draw is accepted, i.e. the refresh is a
+    rejection sampler of the likelihood conditional truncated at zero. A
+    proposal that sends a flux below zero is rejected for that image only
+    (the model forbids it; for a faint epoch that happens often and must
+    not block the other epochs).
+    A ridge is added to A's diagonal so a column without support stays
+    solvable: `extra_jitter` x that coordinate's own diagonal entry (1 where
+    the entry is zero). It is per coordinate because the entries carry
+    different units (sky and flux) and the frozen coordinates' placeholder
+    1 must not set the scale: a ridge of 1e-6 x the mean diagonal was 3 to
+    15% of the flux precisions with the sky frozen, which pulled the
+    proposals that much toward zero. The proposal differs from the
+    likelihood conditional by exp(-sum(jitter c^2) / 2), and the acceptance
     ratio carries the matching term, so the move stays exact. c_mean and
     c_cov are the mean and covariance of that Gaussian proposal (the
     likelihood's conditional of the physical values given the rest of the
@@ -1016,6 +1027,7 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
     lin_is_log = jnp.asarray(lin["is_log"])
     prior_mean = jnp.asarray(lin["prior_mean"])
     prior_prec = jnp.asarray(lin["prior_prec"])
+    prior_slope = jnp.asarray(lin.get("prior_slope", np.zeros(len(lin["idx"]))))
     pix_image = jnp.asarray(lin["pix_image"])
     n_images = int(lin["n_images"])
     n_groups = int(lin_group.max()) + 1
@@ -1035,9 +1047,6 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
         phi = J[group_of] * same_image / dcdx[:, None]
         return phi, c
 
-    def lp_lin(xl):
-        return -0.5 * jnp.sum(prior_prec * (xl - prior_mean) ** 2)
-
     def single(key, x, t, jj, active):
         key_z, key_u = jax.random.split(key)
         # the linear coordinates are not scene coordinates, so x_hat differs from x only on the scene
@@ -1047,9 +1056,10 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
         phi_a = phi * active[:, None]
         r = data - images(x_hat) + phi_a.T @ c  # data minus the base image
         pw = phi_a * w[None, :]
-        A = pw @ phi_a.T + jnp.diag(1.0 - active)
-        jitter = extra_jitter * jnp.trace(A) / K + 1e-30
-        A = A + jnp.diag(active) * jitter  # a column without support stays solvable
+        A = pw @ phi_a.T
+        support = jnp.diagonal(A)
+        jitter = active * jnp.where(support > 0, extra_jitter * support, 1.0)  # a column without support stays solvable
+        A = A + jnp.diag(1.0 - active + jitter)
         b = pw @ r + (1.0 - active) * c
         L = jnp.linalg.cholesky(A)
         c_mean = jax.scipy.linalg.cho_solve((L, True), b)
@@ -1065,8 +1075,9 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
         # negative draw) must not veto every other epoch's refresh.
         per_coord = (
             -0.5 * prior_prec * ((x_lin_new - prior_mean) ** 2 - (x_lin - prior_mean) ** 2)
+            + prior_slope * (x_lin_new - x_lin)
             + jnp.where(lin_is_log & (active > 0), x_lin - x_lin_new, 0.0)  # Jacobian of c = exp(x)
-            + 0.5 * jitter * (c_new**2 - c**2) * active  # likelihood / proposal mismatch from the ridge
+            + 0.5 * jitter * (c_new**2 - c**2)  # likelihood / proposal mismatch from the ridge
         )
         bad = (active > 0) & ((lin_is_log & (c_new <= 0)) | ~jnp.isfinite(c_new) | ~jnp.isfinite(per_coord))
         log_alpha = jax.ops.segment_sum(jnp.where(bad, 0.0, per_coord), lin_image, n_images)
