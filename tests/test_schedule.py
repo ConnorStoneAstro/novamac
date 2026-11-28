@@ -102,14 +102,15 @@ def test_ramp_chunks_classify_whole_chunks_and_reject_mixed_ones():
 
 
 def test_default_schedule_has_whole_chunk_ramps_and_plateaus():
-    """The production defaults (t = 1 start, 17 ramps of 256 and 16 plateaus
-    of 256) must land every plateau on a chunk boundary: 1 - 3328/4352 is not
+    """The production defaults (t = 1 start, five ramps of 128 around plateaus
+    of 512, 512, 1024 and 1024 steps) must land every plateau on a chunk boundary: 1 - 3328/4352 is not
     bit-identical to 4/17, which once started that plateau one step late."""
     ts, starts = build_schedule(
         1.0, Novamac.warmup_steps, Novamac.anneal_steps, Novamac.hold_steps, Novamac.plateau_at, Novamac.plateau_steps
     )
     ramp = Novamac.anneal_steps // (len(Novamac.plateau_at) + 1)
-    expected = Novamac.warmup_steps + ramp + np.arange(len(Novamac.plateau_at)) * (ramp + Novamac.plateau_steps)
+    lengths = np.broadcast_to(Novamac.plateau_steps, len(Novamac.plateau_at))  # one per plateau, hottest first
+    expected = Novamac.warmup_steps + ramp * np.arange(1, len(lengths) + 1) + np.concatenate([[0], np.cumsum(lengths)[:-1]])
     assert np.array_equal(starts, expected), "every plateau starts right after a whole ramp"
     ts_prev = np.concatenate([[ts[0]], ts[:-1]])
     n = Novamac.chunk_steps

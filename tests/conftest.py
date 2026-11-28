@@ -37,7 +37,7 @@ FAST_SETTINGS = dict(
     anneal_steps=32,
     hold_steps=16,
     save_every=16,
-    plateau_steps=0,  # no plateaus (the package default has sixteen of 256 steps)
+    plateau_steps=0,  # no plateaus (the package default has four, of 512 to 1024 steps)
     # the defaults before the Nov 2026 production settings (predictor-only
     # ramps below t = 0.6, prior_t_min 0.1, every block free from the start,
     # frozen scene scale, no mean correction, tight WCS and alignment), so

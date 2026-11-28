@@ -158,17 +158,19 @@ class Novamac:
     # to a gentler anneal.
     plateau_at = (0.8, 0.6, 0.4, 0.2)
     # steps at each fixed t inside the anneal: one number for every plateau, or
-    # one per plateau in anneal order (highest t first; the hotter plateaus
-    # sample a smoother density and may be shorter). The anneal phase is
-    # anneal_steps + the plateaus' total long.
-    plateau_steps = 1024
+    # one per plateau in anneal order (highest t first). The default halves
+    # the two hottest plateaus: on four Rubin-like mocks (2026-11) that left
+    # the fluxes and the hold unchanged against four plateaus of 1024, the
+    # third plateau making up what the first two leave undone, for 15% less
+    # run time. The anneal phase is anneal_steps + the plateaus' total long.
+    plateau_steps = (512, 512, 1024, 1024)
     hold_steps = 1536  # at t = 0: HMC at the true posterior; hold_adapt_chunks of adaptation, then 512 steps of draws
     # The step sizes keep adapting for this many chunks of the hold (the cut at
     # the hold start is a guess) and are then frozen, chain restarts stop, and
     # the states saved from then on (trace "draws_from_step") are the posterior
     # draws: a state-dependent adaptation or restart during collection would
     # break the fixed-kernel stationarity the draws rely on.
-    # 32 chunks = 1024 steps, as long as a plateau: the hold starts from the
+    # 32 chunks = 1024 steps, as long as the last plateaus: the hold starts from the
     # scene the last ramp broke and heals it over a few hundred steps; frozen
     # after 4 chunks the step size was the easy region's and the acceptance
     # collapsed once the chains reached the stiff posterior, and 16 chunks
@@ -202,7 +204,7 @@ class Novamac:
     # from one noise level to the next under the prior alone and the likelihood
     # acts only on the plateaus and the hold. Needs plateaus, and the warmup,
     # every ramp segment and every plateau must be whole chunks
-    # (sampler.ramp_chunks); the default schedule is 4 plateaus of 1024 with
+    # (sampler.ramp_chunks); the default schedule is plateaus of 512, 512, 1024 and 1024 with
     # anneal_steps 640 (ramps of 128 steps).
     ramp_predictor_only = True
     # ... and only on the ramps that start at t <= ramp_predictor_below (the
