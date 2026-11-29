@@ -207,7 +207,7 @@ def summarize_draws(fluxes, trace):
     return f.mean(axis=0), f.std(axis=0), f.shape[0]
 
 
-def likelihood_flux_moments(trace, reweight=True):
+def likelihood_flux_moments(trace, correct=True):
     """
     The likelihood-only point-source fluxes: what the data say about each
     flux with the positivity constraint taken out, the number to hand to an
@@ -221,18 +221,24 @@ def likelihood_flux_moments(trace, reweight=True):
     the states: the mean of their means, and the mean of their variances plus
     the scatter of their means, so the uncertainty of the scene is included.
 
-    The states were sampled with flux > 0, so each state s carries the
-    factor prod_k Phi(mean_sk / std_sk) (the part of its conditional the
-    constraint keeps); `reweight` divides it out with self-normalised
-    weights, which makes the mixture the marginal under a prior flat in the
-    flux on the whole real line. The weights are close to uniform unless
-    many epochs are consistent with zero; `ess` is their effective number
-    of states (n_states when uniform).
+    The states were sampled with flux > 0, so the density of the conditional
+    means m over the states carries the factor prod_k Phi(m_k / std_k) (the
+    part of each conditional the constraint keeps), which favours a scene
+    that is fainter under the transient and so raises every flux of a source
+    with many epochs consistent with zero. `correct` divides the factor out
+    of the Gaussian that matches the states' means (mean mu, covariance S):
+    with g and H the gradient and Hessian of - sum_k ln Phi(m_k / std_k) at
+    mu, the means have covariance S' = (S^-1 - H)^-1 and mean mu + S' g
+    under a prior flat in the flux on the whole real line. (Importance
+    weights 1 / prod_k Phi do the same exactly but collapse onto one or two
+    states once tens of epochs are undetected.) H is capped where it would
+    more than double the variance of the means along some direction.
 
     Returns {"mean", "std"}: (P, N), nan on template images and where the
-    flux was not refreshed, "n_states" and "ess"; None if the run stored no
-    conditionals or has no draw chunk yet. The posterior of the sampled
-    (positive) flux is summarize_draws.
+    flux was not refreshed, "shift": (P, N), the correction of the mean in
+    units of std (<= 0, about -0.5 with 25 undetected epochs), and
+    "n_states"; None if the run stored no conditionals or has no draw chunk
+    yet. The posterior of the sampled (positive) flux is summarize_draws.
     """
     if "cond_mean" not in trace:
         return None
@@ -244,18 +250,25 @@ def likelihood_flux_moments(trace, reweight=True):
     if len(hold) == 0 or len(k) == 0:
         return None
     means = trace["cond_mean"][hold].astype(np.float64)[:, :, k].reshape(-1, len(k))  # (S, K)
-    var = np.einsum("sckk->sck", trace["cond_cov"][hold].astype(np.float64))[:, :, k].reshape(-1, len(k))
-    logw = np.zeros(len(means))
-    if reweight:
+    var = np.einsum("sckk->sck", trace["cond_cov"][hold].astype(np.float64))[:, :, k].reshape(-1, len(k)).mean(axis=0)
+    mu = means.mean(axis=0)
+    spread = np.atleast_2d(np.cov(means.T, bias=True))  # (K, K): the scene's part of the uncertainty
+    mean = mu
+    if correct:
         from scipy.special import log_ndtr
 
-        logw = -np.sum(log_ndtr(means / np.sqrt(var)), axis=1)
-    w = np.exp(logw - logw.max())
-    w /= w.sum()
-    mean = w @ means
-    std = np.sqrt(np.maximum(w @ (var + means**2) - mean**2, 0.0))
+        sd = np.sqrt(var)
+        z = mu / sd
+        r = np.exp(-0.5 * z**2 - 0.5 * np.log(2 * np.pi) - log_ndtr(z))  # phi / Phi
+        g, h = -r / sd, r * (z + r) / var
+        top = np.linalg.eigvalsh(np.sqrt(h)[:, None] * spread * np.sqrt(h)[None, :])[-1]
+        h = h * min(1.0, 0.5 / top) if top > 0 else h
+        spread = np.linalg.solve(np.eye(len(k)) - spread * h[None, :], spread)
+        mean = mu + spread @ g
+    std = np.sqrt(var + np.diagonal(spread))
     source, image = np.asarray(trace["lin_source"])[k], np.asarray(trace["lin_image"])[k]
     shape = (int(source.max()) + 1, int(np.max(trace["lin_image"])) + 1)
-    out = {"mean": np.full(shape, np.nan), "std": np.full(shape, np.nan), "n_states": len(means), "ess": float(1.0 / np.sum(w**2))}
-    out["mean"][source, image], out["std"][source, image] = mean, std
+    out = {name: np.full(shape, np.nan) for name in ("mean", "std", "shift")}
+    out["mean"][source, image], out["std"][source, image], out["shift"][source, image] = mean, std, (mean - mu) / std
+    out["n_states"] = len(means)
     return out

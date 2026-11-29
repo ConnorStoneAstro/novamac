@@ -1840,11 +1840,11 @@ class Novamac:
         """The trace of the run on disk (products.py)."""
         return self.files.load_trace()
 
-    def likelihood_fluxes(self, reweight=True):
+    def likelihood_fluxes(self, correct=True):
         """The likelihood-only fluxes of the run (products.likelihood_flux_moments):
         {"mean", "std"} (P, N), unbiased and free to be negative, next to the
         posterior of the positive model flux in the chain file."""
-        return likelihood_flux_moments(self.load_trace(), reweight=reweight)
+        return likelihood_flux_moments(self.load_trace(), correct=correct)
 
     def plot_all(self, raise_errors=False):
         """Every figure (plots.py) from the products on disk."""

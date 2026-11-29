@@ -102,7 +102,7 @@ def test_posterior_run_plots_and_diagnostics(tmp_path, prior_dir, synthetic):
     sn = ~np.asarray(nm.is_template, dtype=bool)
     assert like["mean"].shape == like["std"].shape == (nm.n_sources, nm.n_images)
     assert np.all(np.isfinite(like["mean"][:, sn])) and np.all(like["std"][:, sn] > 0) and np.all(np.isnan(like["mean"][:, ~sn]))
-    assert 1.0 <= like["ess"] <= like["n_states"] + 1e-6
+    assert np.all(like["shift"][:, sn] <= 0) and like["n_states"] > 0
 
     paths = nm.plot_all(raise_errors=True)
     for what in FIGURES:
@@ -330,30 +330,39 @@ def test_scene_log_lik_matches_the_masked_full_gradient(tmp_path, prior_dir, syn
     assert float(log_lik(x + 0.01, ev)) == pytest.approx(float(jax.value_and_grad(log_lik)(x + 0.01, ev)[0]))
 
 
-def test_likelihood_flux_moments_reweight_removes_the_positivity_factor():
-    """Two states of one chain, one flux: the mixture's moments, and the
-    weights 1 / Phi(mean / std) that undo the flux > 0 selection of the states."""
+def test_likelihood_flux_moments_remove_the_positivity_factor():
+    """Two states of one chain, one flux: the mixture's moments. Then two
+    fluxes sharing a scene offset, the states selected with probability
+    prod Phi(mean / std) as sampling with flux > 0 selects them: the
+    correction recovers the moments before the selection."""
     from scipy.stats import norm
 
     from novamac.products import likelihood_flux_moments
 
-    m, sd = np.array([-1.0, 2.0]), np.array([1.0, 2.0])
-    cond_mean = np.zeros((3, 1, 2), np.float32)  # (chunks, chains, K): a sky level and the flux
-    cond_mean[1:, 0, 1] = m
-    cond_cov = np.zeros((3, 1, 2, 2), np.float32)
-    cond_cov[:, 0, 0, 0] = 1.0
-    cond_cov[1:, 0, 1, 1] = sd**2
-    cond_cov[0, 0, 1, 1] = 1.0
-    trace = {
-        "cond_mean": cond_mean, "cond_cov": cond_cov, "chunk_step": np.array([8, 16, 24]), "steps_done": 24, "draws_from_step": 16,
-        "lin_source": np.array([-1, 0]), "lin_image": np.array([1, 1]),
-    }  # fmt: skip
-    plain = likelihood_flux_moments(trace, reweight=False)
-    assert plain["n_states"] == 2 and np.isclose(plain["ess"], 2.0)
+    def trace_of(m, sd):  # (S, K) conditional means and stds, one chain, a sky level beside the fluxes
+        S, K = m.shape
+        cond_mean = np.zeros((S + 1, 1, K + 1), np.float32)  # chunk 0 is before the draw phase
+        cond_mean[1:, 0, 1:] = m
+        cond_cov = np.tile(np.eye(K + 1, dtype=np.float32), (S + 1, 1, 1, 1))
+        cond_cov[1:, 0, np.arange(1, K + 1), np.arange(1, K + 1)] = sd**2
+        return {
+            "cond_mean": cond_mean, "cond_cov": cond_cov, "chunk_step": 8 * np.arange(1, S + 2), "steps_done": 8 * (S + 1), "draws_from_step": 16,
+            "lin_source": np.array([-1] + [0] * K), "lin_image": np.arange(K + 1),
+        }  # fmt: skip
+
+    m, sd = np.array([[-1.0], [2.0]]), np.array([[1.0], [2.0]])
+    plain = likelihood_flux_moments(trace_of(m, sd), correct=False)
+    assert plain["n_states"] == 2 and plain["shift"][0, 1] == 0
     assert np.isclose(plain["mean"][0, 1], m.mean()) and np.isnan(plain["mean"][0, 0])
     assert np.isclose(plain["std"][0, 1], np.sqrt(np.mean(sd**2) + m.var()))
-    w = 1 / norm.cdf(m / sd)
-    w /= w.sum()
-    out = likelihood_flux_moments(trace)
-    assert np.isclose(out["mean"][0, 1], w @ m) and np.isclose(out["ess"], 1 / np.sum(w**2))
-    assert np.isclose(out["std"][0, 1], np.sqrt(w @ (sd**2 + m**2) - (w @ m) ** 2))
+
+    rng = np.random.default_rng(0)
+    base, scene, sd = np.array([0.4, 1.0]), 0.4, np.ones(2)
+    m = base + scene * rng.standard_normal((400000, 1))  # both fluxes move with the scene under the source
+    m = m[rng.uniform(size=len(m)) < np.prod(norm.cdf(m / sd), axis=1)]
+    plain = likelihood_flux_moments(trace_of(m, np.broadcast_to(sd, m.shape)), correct=False)
+    out = likelihood_flux_moments(trace_of(m, np.broadcast_to(sd, m.shape)))
+    assert np.all(plain["mean"][0, 1:] - base > 0.1)  # the selection raises both fluxes
+    assert np.allclose(out["mean"][0, 1:], base, atol=0.02)
+    assert np.allclose(out["std"][0, 1:], np.sqrt(sd**2 + scene**2), atol=0.02)
+    assert np.all(out["shift"][0, 1:] < -0.1)
