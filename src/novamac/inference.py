@@ -481,10 +481,11 @@ class Novamac:
     prior_widths = {
         "wcs": 0.02,  # arcsec; None = one data pixel
         "ps_position": 0.2,  # arcsec; a data pixel: the input position is at least that good
+        # the PSF is sampled as (n, FWHM, e1, e2) per image (psf.moffat_to_shape); starting
+        # points for a pipeline PSF model, to be checked against real data
         "psf_n": 0.2,
-        "psf_Rd": 0.1,  # relative
-        "psf_q": 0.05,
-        "psf_PA": 0.1,  # rad
+        "psf_fwhm": 0.02,  # relative
+        "psf_e": 0.01,  # each ellipticity component, e = (1 - q) / (1 + q)
         "scene_scale": 2.0,  # natural log; None for an improper flat prior
     }
 

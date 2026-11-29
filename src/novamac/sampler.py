@@ -140,7 +140,7 @@ def parameter_blocks(model, release_t, release_latest_t):
         "alignment": [block_indices(model, crtan, element=(k,)) for k in range(2)],
         "ps_flux": [block_indices(model, [m.flux.allflux]) for m in ps],
         "ps_center": [[i] for m in ps for i in block_indices(model, [m.center])],
-        "psf": [block_indices(model, [p]) for p in (psf.n, psf.Rd, psf.q, psf.PA)],
+        "psf": [block_indices(model, [p]) for p in (psf.n, psf.Rd.fwhm, psf.q.e1, psf.q.e2)],
     }
     unknown = set(release_t) - set(groups)
     if unknown:
@@ -323,9 +323,9 @@ def prior_precision(model, weight, mask):
         id(pix.I): (1.0 / sigma_min**2, sigma_min**2),  # the prior at sigma_min is at most this curved
         id(pix.scale): (0.0 if scale_w is None else 1.0 / scale_w**2, 1.0 if scale_w is None else scale_w**2),
         id(psf.n): (1.0 / widths["psf_n"] ** 2, widths["psf_n"] ** 2),
-        id(psf.Rd): (1.0 / widths["psf_Rd"] ** 2, widths["psf_Rd"] ** 2),  # log-transformed: relative width
-        id(psf.q): (1.0 / widths["psf_q"] ** 2, widths["psf_q"] ** 2),
-        id(psf.PA): (1.0 / widths["psf_PA"] ** 2, widths["psf_PA"] ** 2),
+        id(psf.Rd.fwhm): (1.0 / widths["psf_fwhm"] ** 2, widths["psf_fwhm"] ** 2),  # log-transformed: relative width
+        id(psf.q.e1): (1.0 / widths["psf_e"] ** 2, widths["psf_e"] ** 2),
+        id(psf.q.e2): (1.0 / widths["psf_e"] ** 2, widths["psf_e"] ** 2),
         id(sky.I0): lambda idx: (
             (0.0, 1.0 / unmasked_weight[idx[0] if idx else 0]) if sky_w is None
             else (1.0 / sky_w[idx[0] if idx else 0] ** 2, sky_w[idx[0] if idx else 0] ** 2)

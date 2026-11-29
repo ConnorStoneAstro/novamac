@@ -24,6 +24,40 @@ import numpy as np
 from .utils import log
 
 
+def moffat_to_shape(n, Rd, q, PA, xp=np):
+    """
+    The PSF coordinates novamac samples, from the Moffat parameters it is
+    given: (fwhm, e1, e2), with n kept as it is.
+
+    fwhm   full width at half maximum of the circular Moffat of the same
+           area, 2 Rd sqrt(q) sqrt(2^(1/n) - 1) (Rd is the scale along the
+           major axis), in the units of Rd
+    e1, e2 ellipticity components e cos(2 PA), e sin(2 PA) with
+           e = (1 - q) / (1 + q)
+
+    A round PSF is the ordinary point e1 = e2 = 0 (q has an edge at 1 there
+    and PA is undefined), PA's wrap at 0 / pi disappears, and the size no
+    longer changes with the ellipticity: the profile is an analytic function
+    of (e1, e2), R^2 / Rd_circ^2 = r^2 [1 + e^2 - 2 (e1 cos 2t + e2 sin 2t)] / (1 - e^2).
+    """
+    e = (1.0 - q) / (1.0 + q)
+    fwhm = 2.0 * Rd * xp.sqrt(q) * xp.sqrt(2.0 ** (1.0 / n) - 1.0)
+    return fwhm, e * xp.cos(2.0 * PA), e * xp.sin(2.0 * PA)
+
+
+def shape_to_moffat(n, fwhm, e1, e2, xp=np):
+    """The inverse of moffat_to_shape: (Rd, q, PA), PA in [0, pi). At
+    e1 = e2 = 0 the result is q = 1, PA = 0 with zero gradients (the image
+    does not depend on PA there), so a round PSF is safe to differentiate."""
+    ee = e1**2 + e2**2
+    some = ee > 0
+    e = xp.where(some, xp.sqrt(xp.where(some, ee, 1.0)), 0.0)
+    q = (1.0 - e) / (1.0 + e)
+    PA = xp.mod(0.5 * xp.arctan2(xp.where(some, e2, 0.0), xp.where(some, e1, 1.0)), np.pi)
+    Rd = fwhm / (2.0 * xp.sqrt(q) * xp.sqrt(2.0 ** (1.0 / n) - 1.0))
+    return Rd, q, PA
+
+
 def fit_moffat_psf(psf, upsample=1, variance=None, ellipse=True, init=None, max_iter=100, relative_tolerance=1e-4, verbose=0):
     """
     Fit a Moffat PSF model to one PSF image.

@@ -42,10 +42,9 @@ def build_prior(
     host_prior_loc,
     wcs_prior_width: float = 0.3,
     ps_position_prior_width: float = 0.5,
-    psf_n_prior_width: float = 0.5,
-    psf_Rd_prior_width: float = 0.2,
-    psf_q_prior_width: float = 0.1,
-    psf_PA_prior_width: float = 0.2,
+    psf_n_prior_width: float = 0.2,
+    psf_fwhm_prior_width: float = 0.02,
+    psf_e_prior_width: float = 0.01,
     scene_scale_prior_width: float = 3.0,
     sky_prior_width=None,
     prior_scene_factor: float = 1.0,
@@ -76,6 +75,10 @@ def build_prior(
       moves in ln(flux), where that prior is exp(ln flux) (the Jacobian), so its log is
       + ln(flux): no width and no centre. A prior flat in ln(flux) would be 1 / flux in the
       flux, which piles the posterior of a faint epoch up at zero.
+      - psf_n_prior_width, psf_fwhm_prior_width, psf_e_prior_width: The widths of the Gaussian
+        priors on the PSF of each image, centred on the values given: the Moffat index n, the
+        natural log of the FWHM (so a relative width) and each ellipticity component e1, e2
+        (psf.moffat_to_shape; these are the coordinates the PSF is sampled in)
       - sky_prior_width: The width of the Gaussian prior on each image's sky level, centred
         on its initial value (the pipeline's estimate), in the sky's units (flux per arcsec^2):
         one value or one per image (N,). None for no prior (the sky is then constrained by
@@ -89,9 +92,9 @@ def build_prior(
     crtan0 = jnp.array(model.meta.crtan0)
     ps_center0 = jnp.array(model.meta.ps_center0)
     psf_n0 = jnp.array(model.meta.psf_n0)
-    psf_Rd0 = jnp.array(model.meta.psf_Rd0)
-    psf_q0 = jnp.array(model.meta.psf_q0)
-    psf_PA0 = jnp.array(model.meta.psf_PA0)
+    psf_fwhm0 = jnp.array(model.meta.psf_fwhm0)
+    psf_e10 = jnp.array(model.meta.psf_e10)
+    psf_e20 = jnp.array(model.meta.psf_e20)
     sky0 = jnp.array(model.meta.sky_I0)
     if sky_prior_width is not None:
         sky_prior_width = np.broadcast_to(np.asarray(sky_prior_width, dtype=float), np.shape(model.meta.sky_I0)).copy()
@@ -116,9 +119,8 @@ def build_prior(
         "wcs": wcs_prior_width,
         "ps_position": ps_position_prior_width,
         "psf_n": psf_n_prior_width,
-        "psf_Rd": psf_Rd_prior_width,
-        "psf_q": psf_q_prior_width,
-        "psf_PA": psf_PA_prior_width,
+        "psf_fwhm": psf_fwhm_prior_width,
+        "psf_e": psf_e_prior_width,
         "scene_scale": scene_scale_prior_width,
         "sky": sky_prior_width,
     }
@@ -155,9 +157,8 @@ def build_prior(
         # PSF prior (the PSF params are per image, shape (N,), so sum over images)
         psf = self.models.pixelated_batch_model.model.psf
         lp = lp - 0.5 * ap.backend.sum((psf.n.value - psf_n0) ** 2) / psf_n_prior_width**2
-        lp = lp - 0.5 * ap.backend.sum((psf.Rd.value / psf_Rd0 - 1) ** 2) / psf_Rd_prior_width**2
-        lp = lp - 0.5 * ap.backend.sum((psf.q.value - psf_q0) ** 2) / psf_q_prior_width**2
-        lp = lp - 0.5 * ap.backend.sum((psf.PA.value - psf_PA0) ** 2) / psf_PA_prior_width**2
+        lp = lp - 0.5 * ap.backend.sum(jnp.log(psf.Rd.fwhm.value / psf_fwhm0) ** 2) / psf_fwhm_prior_width**2
+        lp = lp - 0.5 * ap.backend.sum((psf.q.e1.value - psf_e10) ** 2 + (psf.q.e2.value - psf_e20) ** 2) / psf_e_prior_width**2
 
         # Prior on the sky levels (per image)
         if sky_prior_width is not None:

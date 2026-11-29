@@ -55,6 +55,7 @@ from .products import (  # noqa: E402
     load_chain_state,
     likelihood_flux_moments,
     read_param_history,
+    read_psf_history,
     read_scene_history,
     summarize_draws,
 )
@@ -321,7 +322,7 @@ def plot_parameter_traces(nm, trace=None):
         centre_all = np.concatenate([rp(f"ps_batch_model_{p}/model/center/value") for p in range(P)], axis=2)
         sky_all = rp("sky_batch_model/model/I0/value")
         scale_all = rp("pixelated_batch_model/model/scale/value")[:, :, None]
-        psf_all = {k: rp(f"_psf/{k}/value") for k in ("n", "Rd", "q", "PA")}
+        psf_all = read_psf_history(h5, n_chains)
     # per chain, as the trace panels take them
     align = [crtan[:, c] - crtan0[None] for c in range(n_chains)]
     centre = [centre_all[:, c] for c in range(n_chains)]
@@ -345,9 +346,9 @@ def plot_parameter_traces(nm, trace=None):
     _trace_panel(axes[0], saved_step, scale, n_chains, trace, "scene scale (model = scale x I)")
     _trace_panel(axes[1], saved_step, sky, n_chains, trace, "sky level [data units / arcsec^2]")
     _trace_panel(axes[2], saved_step, psf["n"], n_chains, trace, "PSF n")
-    _trace_panel(axes[3], saved_step, psf["Rd"], n_chains, trace, "PSF Rd [data px]")
-    _trace_panel(axes[4], saved_step, psf["q"], n_chains, trace, "PSF q")
-    _trace_panel(axes[5], saved_step, psf["PA"], n_chains, trace, "PSF PA [rad]")
+    _trace_panel(axes[3], saved_step, psf["fwhm"], n_chains, trace, "PSF FWHM [data px]")
+    _trace_panel(axes[4], saved_step, psf["e1"], n_chains, trace, "PSF e1")
+    _trace_panel(axes[5], saved_step, psf["e2"], n_chains, trace, "PSF e2")
     axes[0].set_title(f"{nm.name}: scene scale, per-image sky and PSF traces (one line per image)")
     axes[0].legend(fontsize=8)
     axes[-1].set_xlabel("HMC step")

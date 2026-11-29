@@ -2,6 +2,9 @@ from typing import Union
 import types
 import numpy as np
 import astrophot as ap
+import jax.numpy as jnp
+
+from .psf import moffat_to_shape, shape_to_moffat
 
 
 def build_likelihood(
@@ -121,19 +124,34 @@ def build_likelihood(
 
     # Construct PSF Model
     # ----------------------------------------------------------------
+    # Sampled as (n, fwhm, e1, e2) (psf.moffat_to_shape): the Moffat's Rd, q
+    # and PA are functions of those, so a round PSF is an ordinary point (no
+    # edge at q = 1, no wrap of PA) and the size is the pipeline's FWHM.
+    fwhm0, e1_0, e2_0 = moffat_to_shape(np.asarray(psf_n), np.asarray(psf_Rd), np.asarray(psf_q), np.asarray(psf_PA))
+    psf_shape_params = [
+        ap.Param("fwhm", fwhm0, shape=(), dynamic=True, valid=(0, None),
+                 description="FWHM of the circular Moffat of the same area, data pixels"),
+        ap.Param("e1", e1_0, shape=(), dynamic=True, description="PSF ellipticity component e cos(2 PA), e = (1 - q) / (1 + q)"),
+        ap.Param("e2", e2_0, shape=(), dynamic=True, description="PSF ellipticity component e sin(2 PA)"),
+    ]  # fmt: skip
+    as_moffat = lambda p, k: shape_to_moffat(p.n.value, p.fwhm.value, p.e1.value, p.e2.value, xp=jnp)[k]  # noqa: E731
     psf_model = ap.Model(
         name="psf_model",
         model_type="moffat ellipse psf model",
         n=psf_n,
-        Rd=psf_Rd,
-        q=psf_q,
-        PA=psf_PA,
+        Rd=lambda p: as_moffat(p, 0),
+        q=lambda p: as_moffat(p, 1),
+        PA=lambda p: as_moffat(p, 2),
         sampling_mode="simpsons",
         integrate_mode="none",
         target=ap.PSFImage(
             data=np.zeros((Hp * psf_upsample, Wp * psf_upsample)), upsample=psf_upsample
         ),
     )
+    for pointer in (psf_model.Rd, psf_model.q, psf_model.PA):
+        pointer.n = psf_model.n
+        for param in psf_shape_params:
+            setattr(pointer, param.name, param)
 
     # Construct Models
     # ----------------------------------------------------------------
@@ -240,9 +258,9 @@ def build_likelihood(
     model.meta.band = band
     model.meta.is_template = is_template
     model.meta.psf_n0 = psf_n
-    model.meta.psf_Rd0 = psf_Rd
-    model.meta.psf_q0 = psf_q
-    model.meta.psf_PA0 = psf_PA
+    model.meta.psf_fwhm0 = fwhm0
+    model.meta.psf_e10 = e1_0
+    model.meta.psf_e20 = e2_0
     model.meta.crpix0 = crpix
     model.meta.crtan0 = crtan
     model.meta.crval0 = crval

@@ -161,6 +161,20 @@ def read_param_history(h5, suffix, n_chains=None):
     return value
 
 
+# Where the chain file keeps the PSF of each image: the sampled coordinates
+# (psf.moffat_to_shape; caskade files a parameter under the first node that
+# links it, so n, fwhm, e1 and e2 sit below one of the Moffat pointers) and
+# the Moffat parameters the model renders, saved as evaluated pointers.
+PSF_DATASETS = {"n": "/n/value", "fwhm": "/fwhm/value", "e1": "/e1/value", "e2": "/e2/value",
+                "Rd": "_psf/Rd/value", "q": "_psf/q/value", "PA": "_psf/PA/value"}  # fmt: skip
+
+
+def read_psf_history(h5, n_chains=None):
+    """All saved states of the PSF parameters, {name: read_param_history}:
+    the sampled n, fwhm, e1, e2 and the Moffat Rd, q, PA they give."""
+    return {k: read_param_history(h5, suffix, n_chains) for k, suffix in PSF_DATASETS.items()}
+
+
 def read_scene_history(h5):
     """All saved states of the pixelated scene (n_saved, n_chains, H, W),
     physical flux (the prior's units; the model renders scale x I)."""
