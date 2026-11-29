@@ -179,16 +179,16 @@ def test_annealed_final_states_match_exact_posterior(toy):
 
 def test_linear_gibbs_draws_from_the_conditional():
     """A diagonal linear model: each 'image' pixel depends on one coordinate,
-    so the Gibbs refresh is an exact Gaussian conditional draw of the
-    likelihood, Metropolis-corrected by the (weak) prior. Iterated over many
-    chains its draws must match the exact posterior; the conditional mean and
-    covariance it reports must match the exact values."""
+    so the Gibbs refresh is an exact draw of the Gaussian conditional of the
+    likelihood times the coordinates' (conjugate) Gaussian prior: every
+    proposal is accepted, the draws match the exact posterior after one
+    refresh, and the mean and covariance it reports are the posterior's."""
     K = 4
     a = jnp.asarray([2.0, 0.5, 1.0, 3.0])
     y = jnp.asarray([1.0, -2.0, 0.5, 3.0])
     noise_sd = 0.3
-    prior_mean = np.zeros(K)
-    prior_prec = np.full(K, 0.05)
+    prior_mean = np.array([0.0, 1.0, -0.5, 2.0])
+    prior_prec = np.array([0.05, 5.0, 0.0, 400.0])  # weak, comparable to the data, none, tighter than the data
     images = lambda x: a * x  # noqa: E731
     lin = {
         "idx": np.arange(K), "group": np.arange(K), "image": np.arange(K), "is_log": np.zeros(K, bool),
@@ -199,19 +199,13 @@ def test_linear_gibbs_draws_from_the_conditional():
     key = jax.random.key(0)
     x = jnp.zeros((C, K), jnp.float32)
     x_new, frac, c_mean, c_cov = gibbs(jax.random.split(key, C), x, 0.0, jnp.zeros(K), jnp.ones(K))
-    exact_prec = np.asarray(a) ** 2 / noise_sd**2
-    exact_cov = 1 / exact_prec
-    exact_mean = np.asarray(a) * np.asarray(y) / noise_sd**2 * exact_cov
-    assert np.allclose(np.asarray(c_mean)[0], exact_mean, rtol=1e-3)
-    assert np.allclose(np.diag(np.asarray(c_cov)[0]), exact_cov, rtol=1e-3)
-    # the proposal is the likelihood's conditional; the MH test with the prior moves the
-    # draws toward the posterior N(post_mean, post_var)
-    post_prec = exact_prec + prior_prec
-    post_mean = (exact_prec * exact_mean + prior_prec * prior_mean) / post_prec
-    assert float(np.mean(np.asarray(frac))) > 0.5
-    for i in range(30):  # iterate so every chain forgets its start whatever the acceptance
-        key, k = jax.random.split(key)
-        x_new, frac, _, _ = gibbs(jax.random.split(k, C), x_new, 0.0, jnp.zeros(K), jnp.ones(K))
+    like_prec = np.asarray(a) ** 2 / noise_sd**2
+    like_mean = np.asarray(y) / np.asarray(a)
+    post_prec = like_prec + prior_prec
+    post_mean = (like_prec * like_mean + prior_prec * prior_mean) / post_prec
+    assert np.allclose(np.asarray(c_mean)[0], post_mean, rtol=1e-3)
+    assert np.allclose(np.diag(np.asarray(c_cov)[0]), 1 / post_prec, rtol=1e-3)
+    assert float(np.mean(np.asarray(frac))) > 0.99
     draws = np.asarray(x_new, np.float64)
     assert np.allclose(draws.mean(0), post_mean, atol=4 / np.sqrt(C * post_prec) + 0.02)
     assert np.allclose(draws.var(0), 1 / post_prec, rtol=0.15)

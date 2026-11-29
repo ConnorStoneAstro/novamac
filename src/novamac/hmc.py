@@ -1014,11 +1014,13 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
     15% of the flux precisions with the sky frozen, which pulled the
     proposals that much toward zero. The proposal differs from the
     likelihood conditional by exp(-sum(jitter c^2) / 2), and the acceptance
-    ratio carries the matching term, so the move stays exact. c_mean and
-    c_cov are the mean and covariance of that Gaussian proposal (the
-    likelihood's conditional of the physical values given the rest of the
-    state, before the prior and the positivity constraint), not posterior
-    moments. `denoise(x, t)` (Target.denoise) gives the scene the likelihood
+    ratio carries the matching term, so the move stays exact. A Gaussian
+    prior on an identity coordinate (a sky level) is conjugate and is part
+    of the proposal; one on a log coordinate enters the acceptance ratio.
+    c_mean and c_cov are the mean and covariance of that Gaussian proposal
+    (the conditional of the physical values given the rest of the state
+    under the likelihood and the sky prior, before the flux prior and the
+    positivity constraint), not posterior moments. `denoise(x, t)` (Target.denoise) gives the scene the likelihood
     sees; the base image and the columns are rendered there.
     """
     lin_idx = jnp.asarray(lin["idx"])
@@ -1061,6 +1063,10 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
         jitter = active * jnp.where(support > 0, extra_jitter * support, 1.0)  # a column without support stays solvable
         A = A + jnp.diag(1.0 - active + jitter)
         b = pw @ r + (1.0 - active) * c
+        # the Gaussian prior of an identity coordinate (a sky level) is conjugate: it goes into the proposal
+        conj = jnp.where(lin_is_log, 0.0, prior_prec) * active
+        A = A + jnp.diag(conj)
+        b = b + conj * prior_mean
         L = jnp.linalg.cholesky(A)
         c_mean = jax.scipy.linalg.cho_solve((L, True), b)
         c_cov = jax.scipy.linalg.cho_solve((L, True), jnp.eye(K, dtype=x.dtype))
@@ -1074,7 +1080,7 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
         # proposals, and one epoch whose flux is consistent with zero (a
         # negative draw) must not veto every other epoch's refresh.
         per_coord = (
-            -0.5 * prior_prec * ((x_lin_new - prior_mean) ** 2 - (x_lin - prior_mean) ** 2)
+            -0.5 * jnp.where(lin_is_log, prior_prec, 0.0) * ((x_lin_new - prior_mean) ** 2 - (x_lin - prior_mean) ** 2)
             + prior_slope * (x_lin_new - x_lin)
             + jnp.where(lin_is_log & (active > 0), x_lin - x_lin_new, 0.0)  # Jacobian of c = exp(x)
             + 0.5 * jitter * (c_new**2 - c**2)  # likelihood / proposal mismatch from the ridge

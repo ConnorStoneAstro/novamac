@@ -47,6 +47,7 @@ def build_prior(
     psf_q_prior_width: float = 0.1,
     psf_PA_prior_width: float = 0.2,
     scene_scale_prior_width: float = 3.0,
+    sky_prior_width=None,
     prior_scene_factor: float = 1.0,
     prior_t_min: float = 0.0,
 ):
@@ -75,6 +76,10 @@ def build_prior(
       moves in ln(flux), where that prior is exp(ln flux) (the Jacobian), so its log is
       + ln(flux): no width and no centre. A prior flat in ln(flux) would be 1 / flux in the
       flux, which piles the posterior of a faint epoch up at zero.
+      - sky_prior_width: The width of the Gaussian prior on each image's sky level, centred
+        on its initial value (the pipeline's estimate), in the sky's units (flux per arcsec^2):
+        one value or one per image (N,). None for no prior (the sky is then constrained by
+        the data alone, and its common level only through the host prior on the scene).
       - scene_scale_prior_width: The width (natural log) of the Gaussian prior on log of the
         scene scale factor, centred on its initial value; broad (3 = a factor of 20 at one
         sigma) so it acts as a soft log-uniform prior. None for no prior (improper flat in log).
@@ -87,6 +92,12 @@ def build_prior(
     psf_Rd0 = jnp.array(model.meta.psf_Rd0)
     psf_q0 = jnp.array(model.meta.psf_q0)
     psf_PA0 = jnp.array(model.meta.psf_PA0)
+    sky0 = jnp.array(model.meta.sky_I0)
+    if sky_prior_width is not None:
+        sky_prior_width = np.broadcast_to(np.asarray(sky_prior_width, dtype=float), np.shape(model.meta.sky_I0)).copy()
+        if not np.all(sky_prior_width > 0):
+            raise ValueError("sky_prior_width must be positive")
+        sky_precision = jnp.array(1.0 / sky_prior_width**2)
     not_template = jnp.array(~model.meta.is_template)
     host_prior = host_prior_loc if isinstance(host_prior_loc, Prior) else load_prior(host_prior_loc)
     # Keep the prior object and the widths reachable from the model, e.g. for
@@ -109,6 +120,7 @@ def build_prior(
         "psf_q": psf_q_prior_width,
         "psf_PA": psf_PA_prior_width,
         "scene_scale": scene_scale_prior_width,
+        "sky": sky_prior_width,
     }
     log_scene_scale0 = float(jnp.log(model.meta.scene_scale0))
 
@@ -147,6 +159,10 @@ def build_prior(
         lp = lp - 0.5 * ap.backend.sum((psf.q.value - psf_q0) ** 2) / psf_q_prior_width**2
         lp = lp - 0.5 * ap.backend.sum((psf.PA.value - psf_PA0) ** 2) / psf_PA_prior_width**2
 
+        # Prior on the sky levels (per image)
+        if sky_prior_width is not None:
+            lp = lp - 0.5 * ap.backend.sum(sky_precision * (self.models.sky_batch_model.model.I0.value - sky0) ** 2)
+
         # Soft log-uniform prior on the scene scale factor
         if scene_scale_prior_width is not None:
             log_scale = jnp.log(self.models.pixelated_batch_model.model.scale.value)
@@ -158,7 +174,7 @@ def build_prior(
     def log_prior_nuisance(self):
         """
         The prior on everything except the scene pixels: image alignment,
-        point source positions and log fluxes, PSF shape, scene scale. All
+        point source positions and log fluxes, PSF shape, sky, scene scale. All
         Gaussian and independent of t, and cheap (no network), so a sampler
         can update these blocks with the scene held fixed without evaluating
         the host prior.

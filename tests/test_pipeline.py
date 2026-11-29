@@ -330,6 +330,42 @@ def test_scene_log_lik_matches_the_masked_full_gradient(tmp_path, prior_dir, syn
     assert float(log_lik(x + 0.01, ev)) == pytest.approx(float(jax.value_and_grad(log_lik)(x + 0.01, ev)[0]))
 
 
+def test_sky_prior_enters_the_nuisance_prior_the_mass_and_the_gibbs_table(tmp_path, prior_dir, synthetic):
+    """sky_err puts a Gaussian prior on each image's sky, centred on `sky`
+    (0 when none is given): the nuisance log prior drops by the Gaussian
+    term, the prior precision of the sky coordinates is 1 / sky_err^2, and
+    the linear Gibbs table carries the same mean and precision."""
+    import caskade as ck
+    from novamac.hmc import block_indices
+    from novamac.sampler import linear_coordinates, prior_precision
+
+    inputs, _ = synthetic
+    N = inputs["data"].shape[0]
+    err = np.linspace(0.5, 2.0, N)
+    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g_sky", sky_err=err, **FAST_SETTINGS, **inputs)
+    model = nm.build_model()
+    assert np.all(nm.sky == 0) and np.allclose(model.meta.prior_widths["sky"], err)
+    sky = model.models.sky_batch_model.model
+    idx = block_indices(model, [sky.I0])
+    with ck.ValidContext(model):
+        x0, group1 = model.get_values()
+        shift = np.linspace(-1.0, 1.0, N)
+        x1 = np.array(x0)
+        x1[idx] += shift
+        lp0 = float(model.log_prior_nuisance((jnp.asarray(x0, DTYPE), jnp.asarray(group1, DTYPE))))
+        lp1 = float(model.log_prior_nuisance((jnp.asarray(x1, DTYPE), jnp.asarray(group1, DTYPE))))
+    assert lp1 - lp0 == pytest.approx(-0.5 * np.sum((shift / err) ** 2), rel=1e-4)
+    precision, reference, _ = prior_precision(model, nm.weight, nm.mask)
+    assert np.allclose(precision[idx], 1 / err**2) and np.allclose(reference[idx], err**2)
+    lin = linear_coordinates(model, np.zeros(len(x0), bool))
+    is_sky = lin["source"] < 0
+    assert np.allclose(lin["prior_prec"][is_sky], 1 / err[lin["image"][is_sky]] ** 2) and np.all(lin["prior_mean"][is_sky] == 0)
+    assert np.all(lin["prior_prec"][~is_sky] == 0)
+    # without sky_err: no prior, the sky starts at the border median
+    plain = Novamac(prior=prior_dir, out_dir=tmp_path / "out2", name="syn_g", **FAST_SETTINGS, **inputs).build_model()
+    assert plain.meta.prior_widths["sky"] is None and np.all(prior_precision(plain, nm.weight, nm.mask)[0][idx] == 0)
+
+
 def test_likelihood_flux_moments_remove_the_positivity_factor():
     """Two states of one chain, one flux: the mixture's moments. Then two
     fluxes sharing a scene offset, the states selected with probability

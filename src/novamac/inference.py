@@ -512,6 +512,7 @@ class Novamac:
         psf_upsample=1,
         ps_flux=None,
         sky=None,
+        sky_err=None,
         init_image=None,
         prior_pixel_scale=None,
         scene_pixel_scale=None,
@@ -549,6 +550,10 @@ class Novamac:
         Optional initial values (estimated from the data when None):
           ps_flux (P, N)            initial point-source flux per image (aperture photometry)
           sky (N,)                  initial residual sky per image, flux per arcsec^2 (border median)
+          sky_err (N,) or float     1 sigma uncertainty of `sky`, same units: the sky is then sampled
+                                    under a Gaussian prior centred on `sky`, which defaults to 0 here
+                                    (sky-subtracted data) instead of the border median. None: no
+                                    prior on the sky
           init_image (Hs, Ws)       initial scene on the scene grid, data units per arcsec^2
                                     (drizzled stack of the templates)
 
@@ -628,6 +633,7 @@ class Novamac:
             self.ps_center = self.ps_center[None, :]
         self.ps_flux = None if ps_flux is None else np.asarray(ps_flux, dtype=float)
         self.sky = None if sky is None else np.asarray(sky, dtype=float)
+        self.sky_err = None if sky_err is None else np.broadcast_to(np.asarray(sky_err, dtype=float), (self.n_images,)).copy()
         self.init_image = None if init_image is None else np.asarray(init_image, dtype=float)
         self.band = str(band)
         self.name = str(name)
@@ -741,8 +747,8 @@ class Novamac:
         # carries whatever diffuse light the sky does not. The border median is
         # only the default sky when none is given.
         area = np.abs(np.linalg.det(cd_arcsec(self.CD)))
-        if self.sky is None:
-            self.sky = np.zeros(self.n_images) if self._border is None else self._border / area
+        if self.sky is None:  # with a prior (sky_err) its centre is the pipeline's sky, 0 when none is given
+            self.sky = np.zeros(self.n_images) if self._border is None or self.sky_err is not None else self._border / area
         self._sky_px = self.sky * area
         scene, info = self._initial_scene(self.crtan)
         self.init_info = info
@@ -789,6 +795,7 @@ class Novamac:
         widths = dict(self.prior_widths)
         if widths.get("wcs") is None:
             widths["wcs"] = self.data_pixel_scale
+        widths["sky"] = self.sky_err
         self.model = build_prior(
             model, self.prior, prior_scene_factor=self.prior_scene_factor, prior_t_min=self.prior_t_min,
             **{f"{k}_prior_width": v for k, v in widths.items()},

@@ -256,7 +256,8 @@ def linear_coordinates(model, frozen):
     """
     Table of the coordinates that enter the model image linearly in their
     physical value (see hmc.make_linear_gibbs_fn): every image's sky level
-    (group 0, identity transform, no prior) and every non-template image's
+    (group 0, identity transform, the Gaussian prior of build_prior if it has
+    one: prior_mean / prior_prec) and every non-template image's
     point source flux for each source p (group p + 1, log transform, the
     flat-in-flux prior of build_prior: slope 1 in ln flux). `frozen` marks
     coordinates that never move (template fluxes); they are left out.
@@ -267,15 +268,20 @@ def linear_coordinates(model, frozen):
     N = len(model.target.images)
     H, W = np.asarray(model.target.images[0].data).shape[-2:]
     params = {id(sky.I0): (0, False, None)}
+    sky_width = model.meta.prior_widths.get("sky")
+    sky0 = np.asarray(model.meta.sky_I0, dtype=float)
     for p in range(P):
         ps = model.models[f"ps_batch_model_{p}"].model
         params[id(ps.flux.allflux)] = (p + 1, True, p)
-    idx, group, image, is_log, source = [], [], [], [], []
+    idx, group, image, is_log, source, prior_mean, prior_prec = [], [], [], [], [], [], []
     for i, (param, ix) in enumerate(entries):
         if id(param) not in params or frozen[i]:
             continue
         g, lg, src = params[id(param)]
         n = int(ix[0]) if len(ix) else 0
+        has_prior = src is None and sky_width is not None
+        prior_mean.append(float(sky0[n]) if has_prior else 0.0)
+        prior_prec.append(1.0 / float(sky_width[n]) ** 2 if has_prior else 0.0)
         idx.append(i)
         group.append(g)
         image.append(n)
@@ -283,7 +289,7 @@ def linear_coordinates(model, frozen):
         source.append(-1 if src is None else src)
     return {
         "idx": np.array(idx, dtype=int), "group": np.array(group, dtype=int), "image": np.array(image, dtype=int),
-        "is_log": np.array(is_log, dtype=bool), "prior_mean": np.zeros(len(idx)), "prior_prec": np.zeros(len(idx)),
+        "is_log": np.array(is_log, dtype=bool), "prior_mean": np.array(prior_mean), "prior_prec": np.array(prior_prec),
         "prior_slope": np.array(is_log, dtype=float),  # log prior = slope x the unconstrained coordinate: + ln flux
         "source": np.array(source, dtype=int), "pix_image": np.repeat(np.arange(N), int(H) * int(W)), "n_images": N,
     }  # fmt: skip
@@ -301,8 +307,8 @@ def prior_precision(model, weight, mask):
     ln flux; its precision here is 1, the scale of the posterior's exp(ln
     flux) tail below the noise, which caps the mass variance of a faint
     epoch at 1 e-fold^2. Also returns the prior-width variances (1 /
-    precision, with the sky's data-only guess 1 / sum(weight)) used as the
-    reference in the release criterion.
+    precision; for a sky without a prior the data-only guess 1 / sum(weight))
+    used as the reference in the release criterion.
     """
     widths = model.meta.prior_widths
     sigma_min = float(sampler_sde(model).sigma_min)
@@ -312,7 +318,7 @@ def prior_precision(model, weight, mask):
     unmasked_weight = np.sum(np.asarray(weight) * ~np.asarray(mask, dtype=bool), axis=(1, 2))
 
     # (prior precision, reference variance) per Param; callables take the element index
-    scale_w = widths.get("scene_scale")
+    scale_w, sky_w = widths.get("scene_scale"), widths.get("sky")
     rules = {
         id(pix.I): (1.0 / sigma_min**2, sigma_min**2),  # the prior at sigma_min is at most this curved
         id(pix.scale): (0.0 if scale_w is None else 1.0 / scale_w**2, 1.0 if scale_w is None else scale_w**2),
@@ -320,7 +326,10 @@ def prior_precision(model, weight, mask):
         id(psf.Rd): (1.0 / widths["psf_Rd"] ** 2, widths["psf_Rd"] ** 2),  # log-transformed: relative width
         id(psf.q): (1.0 / widths["psf_q"] ** 2, widths["psf_q"] ** 2),
         id(psf.PA): (1.0 / widths["psf_PA"] ** 2, widths["psf_PA"] ** 2),
-        id(sky.I0): lambda idx: (0.0, 1.0 / unmasked_weight[idx[0] if idx else 0]),
+        id(sky.I0): lambda idx: (
+            (0.0, 1.0 / unmasked_weight[idx[0] if idx else 0]) if sky_w is None
+            else (1.0 / sky_w[idx[0] if idx else 0] ** 2, sky_w[idx[0] if idx else 0] ** 2)
+        ),
     }
     for target in model.target.images:
         rules[id(target.crtan)] = (1.0 / widths["wcs"] ** 2, widths["wcs"] ** 2)
