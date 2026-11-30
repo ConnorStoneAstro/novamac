@@ -221,12 +221,12 @@ def summarize_draws(fluxes, trace):
     return f.mean(axis=0), f.std(axis=0), f.shape[0]
 
 
-def likelihood_flux_moments(trace, correct=True):
+def likelihood_flux_moments(trace, correct=False):
     """
     The likelihood-only point-source fluxes: what the data say about each
-    flux with the positivity constraint taken out, the number to hand to an
-    analysis that wants unbiased fluxes with Gaussian errors (it can be
-    negative on a faint epoch).
+    flux without the positivity constraint, the number to hand to an
+    analysis that wants fluxes with Gaussian errors (it can be negative on a
+    faint epoch).
 
     At every chunk of the draw phase the linear Gibbs refresh stores, per
     chain, the likelihood's conditional Gaussian of each flux given the rest
@@ -239,20 +239,29 @@ def likelihood_flux_moments(trace, correct=True):
     means m over the states carries the factor prod_k Phi(m_k / std_k) (the
     part of each conditional the constraint keeps), which favours a scene
     that is fainter under the transient and so raises every flux of a source
-    with many epochs consistent with zero. `correct` divides the factor out
-    of the Gaussian that matches the states' means (mean mu, covariance S):
-    with g and H the gradient and Hessian of - sum_k ln Phi(m_k / std_k) at
-    mu, the means have covariance S' = (S^-1 - H)^-1 and mean mu + S' g
-    under a prior flat in the flux on the whole real line. (Importance
-    weights 1 / prod_k Phi do the same exactly but collapse onto one or two
-    states once tens of epochs are undetected.) H is capped where it would
-    more than double the variance of the means along some direction.
+    with many epochs consistent with zero, together: on the mocks +0.09 std
+    per epoch on average, a common offset of about its own error (1.5 at
+    worst) on a light curve with tens of undetected epochs. "shift" is an
+    estimate of that offset, as the correction that would remove it: the
+    factor divided out of the Gaussian that matches the states' means (mean
+    mu, covariance S). With g and H the gradient and Hessian of
+    - sum_k ln Phi(m_k / std_k) at mu, the means have covariance
+    S' = (S^-1 - H)^-1 and mean mu + S' g under a prior flat in the flux on
+    the whole real line; H is capped where it would more than double the
+    variance of the means along some direction. It is reported and not
+    applied: it removes the offset on average over mocks, but it is
+    proportional to S, which 16 chains fix to some 40%, so on the light
+    curves where it is large it moves by as much as the offset between runs
+    of the same data. Read a shift below about -0.3 as a flag that the
+    baseline of that light curve may sit high. `correct` applies it (mean
+    mu + S' g, std from S').
 
     Returns {"mean", "std"}: (P, N), nan on template images and where the
     flux was not refreshed, "shift": (P, N), the correction of the mean in
-    units of std (<= 0, about -0.5 with 25 undetected epochs), and
-    "n_states"; None if the run stored no conditionals or has no draw chunk
-    yet. The posterior of the sampled (positive) flux is summarize_draws.
+    units of std (<= 0, about -0.5 with 25 undetected epochs), applied only
+    with `correct`, and "n_states"; None if the run stored no conditionals
+    or has no draw chunk yet. The posterior of the sampled (positive) flux
+    is summarize_draws.
     """
     if "cond_mean" not in trace:
         return None
@@ -267,22 +276,21 @@ def likelihood_flux_moments(trace, correct=True):
     var = np.einsum("sckk->sck", trace["cond_cov"][hold].astype(np.float64))[:, :, k].reshape(-1, len(k)).mean(axis=0)
     mu = means.mean(axis=0)
     spread = np.atleast_2d(np.cov(means.T, bias=True))  # (K, K): the scene's part of the uncertainty
-    mean = mu
-    if correct:
-        from scipy.special import log_ndtr
+    from scipy.special import log_ndtr
 
-        sd = np.sqrt(var)
-        z = mu / sd
-        r = np.exp(-0.5 * z**2 - 0.5 * np.log(2 * np.pi) - log_ndtr(z))  # phi / Phi
-        g, h = -r / sd, r * (z + r) / var
-        top = np.linalg.eigvalsh(np.sqrt(h)[:, None] * spread * np.sqrt(h)[None, :])[-1]
-        h = h * min(1.0, 0.5 / top) if top > 0 else h
-        spread = np.linalg.solve(np.eye(len(k)) - spread * h[None, :], spread)
-        mean = mu + spread @ g
-    std = np.sqrt(var + np.diagonal(spread))
+    sd = np.sqrt(var)
+    z = mu / sd
+    r = np.exp(-0.5 * z**2 - 0.5 * np.log(2 * np.pi) - log_ndtr(z))  # phi / Phi
+    g, h = -r / sd, r * (z + r) / var
+    top = np.linalg.eigvalsh(np.sqrt(h)[:, None] * spread * np.sqrt(h)[None, :])[-1]
+    h = h * min(1.0, 0.5 / top) if top > 0 else h
+    free = np.linalg.solve(np.eye(len(k)) - spread * h[None, :], spread)  # S': the scatter of the means without the factor
+    mean = mu + free @ g if correct else mu
+    std = np.sqrt(var + np.diagonal(free if correct else spread))
+    shift = free @ g / std
     source, image = np.asarray(trace["lin_source"])[k], np.asarray(trace["lin_image"])[k]
     shape = (int(source.max()) + 1, int(np.max(trace["lin_image"])) + 1)
     out = {name: np.full(shape, np.nan) for name in ("mean", "std", "shift")}
-    out["mean"][source, image], out["std"][source, image], out["shift"][source, image] = mean, std, (mean - mu) / std
+    out["mean"][source, image], out["std"][source, image], out["shift"][source, image] = mean, std, shift
     out["n_states"] = len(means)
     return out

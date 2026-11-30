@@ -366,11 +366,12 @@ def test_sky_prior_enters_the_nuisance_prior_the_mass_and_the_gibbs_table(tmp_pa
     assert plain.meta.prior_widths["sky"] is None and np.all(prior_precision(plain, nm.weight, nm.mask)[0][idx] == 0)
 
 
-def test_likelihood_flux_moments_remove_the_positivity_factor():
+def test_likelihood_flux_moments_and_the_positivity_shift():
     """Two states of one chain, one flux: the mixture's moments. Then two
     fluxes sharing a scene offset, the states selected with probability
-    prod Phi(mean / std) as sampling with flux > 0 selects them: the
-    correction recovers the moments before the selection."""
+    prod Phi(mean / std) as sampling with flux > 0 selects them: the default
+    keeps the mixture and reports the shift, `correct` applies it and
+    recovers the moments before the selection."""
     from scipy.stats import norm
 
     from novamac.products import likelihood_flux_moments
@@ -387,8 +388,8 @@ def test_likelihood_flux_moments_remove_the_positivity_factor():
         }  # fmt: skip
 
     m, sd = np.array([[-1.0], [2.0]]), np.array([[1.0], [2.0]])
-    plain = likelihood_flux_moments(trace_of(m, sd), correct=False)
-    assert plain["n_states"] == 2 and plain["shift"][0, 1] == 0
+    plain = likelihood_flux_moments(trace_of(m, sd))
+    assert plain["n_states"] == 2 and plain["shift"][0, 1] < 0
     assert np.isclose(plain["mean"][0, 1], m.mean()) and np.isnan(plain["mean"][0, 0])
     assert np.isclose(plain["std"][0, 1], np.sqrt(np.mean(sd**2) + m.var()))
 
@@ -396,9 +397,10 @@ def test_likelihood_flux_moments_remove_the_positivity_factor():
     base, scene, sd = np.array([0.4, 1.0]), 0.4, np.ones(2)
     m = base + scene * rng.standard_normal((400000, 1))  # both fluxes move with the scene under the source
     m = m[rng.uniform(size=len(m)) < np.prod(norm.cdf(m / sd), axis=1)]
-    plain = likelihood_flux_moments(trace_of(m, np.broadcast_to(sd, m.shape)), correct=False)
-    out = likelihood_flux_moments(trace_of(m, np.broadcast_to(sd, m.shape)))
+    plain = likelihood_flux_moments(trace_of(m, np.broadcast_to(sd, m.shape)))
+    out = likelihood_flux_moments(trace_of(m, np.broadcast_to(sd, m.shape)), correct=True)
     assert np.all(plain["mean"][0, 1:] - base > 0.1)  # the selection raises both fluxes
     assert np.allclose(out["mean"][0, 1:], base, atol=0.02)
     assert np.allclose(out["std"][0, 1:], np.sqrt(sd**2 + scene**2), atol=0.02)
     assert np.all(out["shift"][0, 1:] < -0.1)
+    assert np.allclose(plain["mean"][0, 1:] + plain["shift"][0, 1:] * plain["std"][0, 1:], out["mean"][0, 1:])  # the shift is the correction, unapplied

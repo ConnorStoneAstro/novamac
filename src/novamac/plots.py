@@ -691,7 +691,7 @@ def plot_all(nm, raise_errors=False):
     if like is not None and len(sn):
         for p in range(like["mean"].shape[0]):
             log(f"source {p}: likelihood-only flux (no positivity) over {like['n_states']} draw-phase states "
-                f"(positivity correction down to {np.nanmin(like['shift'][p]):+.2f} sigma), "
+                f"(estimated positivity offset, not removed, up to {-np.nanmin(like['shift'][p]):.2f} sigma), "
                 f"first/last transient image {like['mean'][p, sn[0]]:.4g} +- {like['std'][p, sn[0]]:.3g} / "
                 f"{like['mean'][p, sn[-1]]:.4g} +- {like['std'][p, sn[-1]]:.3g}")
     attempt("light curve", lambda: plot_lightcurve(nm, fluxes, trace))
