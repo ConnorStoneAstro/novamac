@@ -42,7 +42,10 @@ Schedule (see hmc.py for the method)
   hold     hold_steps at t = 0            HMC only at the true posterior; the
                                           step sizes adapt for hold_adapt_chunks
                                           more chunks, then every kernel is fixed
-                                          and the saved states are the draws
+                                          (each chain's step at the median of
+                                          those that reached the target over the
+                                          last hold_settle_chunks chunks) and
+                                          the saved states are the draws
 
 Mass matrix: fixed in shape, inv_mass(t) = inv_mass0 + mass_sigma_fraction *
 sigma(t)^2 on the scene, with inv_mass0 a Gauss-Newton estimate of the t = 0
@@ -78,6 +81,7 @@ from .build_prior import build_prior, training_floor
 from .hmc import (
     SCORE_FIELDS,
     adapt_step_size,
+    settled_step_size,
     block_indices,
     make_block_curvature_fn,
     make_broadening_fn,
@@ -176,6 +180,15 @@ class Novamac:
     # collapsed once the chains reached the stiff posterior, and 16 chunks
     # still left a drift across the first draws.
     hold_adapt_chunks = 32
+    # The step size the draws use is not the one the adaptation happens to hold
+    # when it stops but, per chain, the median of the step sizes that reached the
+    # target acceptance over the last hold_settle_chunks chunks (hmc.settled_step_size).
+    # The adaptation alternates between a step that works and one step_up larger
+    # that does not, and 60% of the chains end on a raise: on 32 Rubin-like mocks
+    # (2026-11) 4 of 512 chains were fixed at a step past their stability edge and
+    # accepted nothing through all the draws, and 28 of the 29 chains with a draw
+    # acceptance below 0.4 had been raised on the last update.
+    hold_settle_chunks = 16
     # The anneal acceptance is inflated by the predictor (each corrector starts
     # from a slightly displaced state, so its proposals tend to go uphill), which
     # lets the step size grow past what plain HMC at t = 0 can use. The step size
@@ -424,6 +437,15 @@ class Novamac:
     # to it, which matters only near t = 1 in test mode (sigma_max ~ 27 puts the
     # box at ~3 sigma); posterior runs never come near it.
     max_abs_log_scene = 80.0
+    # Reflecting walls on each point source's position, this far (arcsec, each
+    # axis) from the input position; None for no walls. The input position is
+    # good to a few data pixels at worst, and without the walls a position can
+    # run away while the likelihood is broad (mid-anneal) and never return: on 32
+    # Rubin-like mocks (2026-11) 3 of 512 chains ended 1 to 1.9 arcsec out, 5 to 9
+    # widths of the Gaussian position prior, with a log likelihood 270 to 1340
+    # below the other chains. The walls are reflections in the leapfrog (as for
+    # the scene's box), not caskade's two-sided `valid`: see hmc.make_chunk_runner.
+    ps_position_range = 0.6
     stuck_acceptance = 0.1  # per-chunk acceptance below this is reported
     min_step_size = 1e-8  # step size below this is reported as collapsed
 
@@ -1367,6 +1389,15 @@ class Novamac:
         refresh_due = sorted({int(self.warmup_steps), *(int(p) for p in plateau_starts)}) if self.mass_refresh else []
         curv_now, jj_now = gn_curv[scene_idx], jj_np
         runners = {}
+        walls = {}
+        center_idx = np.concatenate([b.idx for b in blocks if b.name == "ps_center"] or [np.zeros(0, dtype=int)]).astype(int)
+        if self.ps_position_range is not None and len(center_idx):
+            walls = {"wall_idx": center_idx, "wall_center": self.ps_center.ravel().astype(np.asarray(positions).dtype),
+                     "wall_half": np.full(len(center_idx), self.ps_position_range, dtype=np.asarray(positions).dtype)}  # fmt: skip
+            start = np.asarray(positions)[:, center_idx]
+            if np.any(np.abs(start - walls["wall_center"]) > walls["wall_half"]):
+                raise ValueError("a point source starts outside ps_position_range of its input position")
+            log(f"point source position walled to +-{self.ps_position_range:g} arcsec of the input position (reflecting)")
         # runners are cached by (chunk length, likelihood on, non-scene step on,
         # predictor-only chunk, constant-t chunk): a constant-t chunk (hold,
         # plateau) skips the predictor and reuses the prior across steps
@@ -1379,7 +1410,7 @@ class Novamac:
                 self.predictor_noise, max_abs_scene=self.max_abs_log_scene, predictor=self.predictor and not const,
                 nuisance_log_prior=log_prior_nuisance if nuis else None, nuisance_steps=self.nuisance_integration_steps,
                 nuisance_log_lik=log_lik_nuisance if nuis else None, nuisance_idx=nuisance_idx, scene_idx=scene_idx,
-                reuse_prior=const and self.reuse_prior_score, carry_score=self.reuse_prior_score,
+                reuse_prior=const and self.reuse_prior_score, carry_score=self.reuse_prior_score, **walls,
             )
         )  # fmt: skip
         lik_on = self._likelihood_on(0, t_start)
@@ -1390,6 +1421,7 @@ class Novamac:
         )  # chunk index until which the adaptation uses the warmup rates (set at the likelihood switch)
         rewarm_nuis_until = -1  # same for the non-scene step (set when it first exists)
         lag_chunks = np.zeros(C, dtype=int)  # consecutive chunks a chain has lagged on the likelihood
+        settle = []  # (step size, acceptance, non-scene step size, non-scene acceptance) of the hold's adaptation chunks
         score_fns = {
             True: make_score_fn(target, broaden_fn, scene_idx),
             False: make_score_fn(target_off, broaden_fn, scene_idx),
@@ -1729,6 +1761,7 @@ class Novamac:
             acceptance_nuis = (
                 np.nanmean(np.asarray(ctrace["accept_prob_nuis"]), axis=1) if nuis_on and not pred_only else None
             )
+            used = np.array(step_size, dtype=float), np.array(step_size_nuis, dtype=float)  # the step sizes this chunk ran with
             adapting = s1 < draws_from
             if adapting and not pred_only:  # (a predictor-only chunk has no acceptance to adapt on)
                 warming = s1 <= self.warmup_steps or ci < rewarm_until
@@ -1743,7 +1776,20 @@ class Novamac:
                         self.step_down_warmup if warming_nuis else self.step_down, self.step_up_warmup if warming_nuis else self.step_up,
                     )  # fmt: skip
             trace["step_size_nuis"][ci] = step_size_nuis if nuis_on else np.nan
+            if hold_start < s1 <= draws_from and not pred_only:
+                settle.append((used[0], acceptance, used[1], acceptance_nuis))
             if s1 == draws_from:
+                recent = settle[-self.hold_settle_chunks :] if self.hold_settle_chunks else []
+                if recent:
+                    held = step_size, step_size_nuis
+                    step_size = settled_step_size([r[0] for r in recent], [r[1] for r in recent], step_size, self.target_acceptance, self.acceptance_tol)
+                    if nuis_on:
+                        step_size_nuis = settled_step_size([r[2] for r in recent], [r[3] for r in recent], step_size_nuis, self.target_acceptance, self.acceptance_tol)  # fmt: skip
+                    log(
+                        f"step sizes settled on the median of those that reached the target over the last {len(recent)} chunks: "
+                        f"x{np.array2string(np.asarray(step_size) / np.asarray(held[0]), precision=2)} of the adapted value"
+                        + (f", non-scene x{np.array2string(np.asarray(step_size_nuis) / np.asarray(held[1]), precision=2)}" if nuis_on else "")
+                    )
                 log(
                     f"step sizes frozen at step {s1}: {np.array2string(np.asarray(step_size), precision=3)}"
                     + (

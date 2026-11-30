@@ -17,6 +17,7 @@ import pytest
 from conftest import FAST_SETTINGS
 from novamac import Novamac
 from novamac._backend import DTYPE
+from novamac.hmc import settled_step_size
 from novamac.products import RunFiles, collect_fluxes, load_chain_state, num_saved_states, read_param_history, read_scene_history
 
 FIGURES = (
@@ -26,8 +27,7 @@ FIGURES = (
 )  # fmt: skip
 
 
-def _check_run(nm, trace):
-    s = FAST_SETTINGS
+def _check_run(nm, trace, s=FAST_SETTINGS):
     assert int(trace["steps_done"]) == s["warmup_steps"] + s["anneal_steps"] + s["hold_steps"]
     assert np.all(np.isfinite(trace["logdensity"]))
     assert nm.files.tweedie.exists() and nm.files.timings.exists() and nm.files.chains.exists()
@@ -70,9 +70,11 @@ def _check_chain_files(nm, trace):
 
 def test_posterior_run_plots_and_diagnostics(tmp_path, prior_dir, synthetic):
     inputs, truth = synthetic
-    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g", **FAST_SETTINGS, **inputs)
+    # a hold long enough for a draw phase: two chunks of adaptation, then two of draws
+    settings = {**FAST_SETTINGS, "hold_steps": 32, "hold_adapt_chunks": 2}
+    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g", **settings, **inputs)
     trace = nm.sample()
-    _check_run(nm, trace)
+    _check_run(nm, trace, settings)
     releasable = np.isfinite(trace["block_t_earliest"])
     assert np.all(trace["block_release_step"][releasable] >= 0), "every releasable block released"
     assert np.any(np.isfinite(trace["accept_prob_nuis"])), "non-scene HMC ran"
@@ -83,13 +85,25 @@ def test_posterior_run_plots_and_diagnostics(tmp_path, prior_dir, synthetic):
     assert list(np.asarray(trace["mass_refresh_step"], dtype=int)) == [FAST_SETTINGS["warmup_steps"]]
     assert not np.array_equal(trace["jj_diag"], trace["jj_diag_setup"]) and np.all(np.isfinite(trace["inv_mass0"]))
     # the draw phase: kernels fixed after hold_adapt_chunks chunks of the hold, no restarts after that
-    s = FAST_SETTINGS
+    s = settings
     hold_start = s["warmup_steps"] + s["anneal_steps"]
-    expected = min(int(trace["steps_done"]), hold_start + Novamac.hold_adapt_chunks * s["chunk_steps"])
+    expected = min(int(trace["steps_done"]), hold_start + s["hold_adapt_chunks"] * s["chunk_steps"])
     assert int(trace["draws_from_step"]) == expected
     n_chunks = len(trace["chunk_step"])
     frozen = trace["chunk_step"] >= expected
-    assert np.all(trace["step_size"][n_chunks - 1] == trace["step_size"][np.argmax(frozen)]) if frozen.any() else True
+    # (the chunk ending at draws_from still ran with the adapted step; the settled one applies from the next)
+    drawing = trace["chunk_step"] > expected
+    assert drawing.sum() == 2
+    assert np.all(trace["step_size"][drawing] == trace["step_size"][n_chunks - 1]) and np.all(trace["step_size_nuis"][drawing] == trace["step_size_nuis"][n_chunks - 1])
+    # ... and it is the median of the hold's step sizes that reached the target, not the last adapted value
+    window = np.where((trace["chunk_step"] > hold_start) & (trace["chunk_step"] <= expected))[0]
+    acc = np.array([trace["accept_prob"][trace["chunk_step"][c] - s["chunk_steps"] : trace["chunk_step"][c]].mean(axis=0) for c in window])
+    settled = settled_step_size(trace["step_size"][window], acc, trace["step_size"][window[-1]], nm.target_acceptance, nm.acceptance_tol)
+    np.testing.assert_allclose(trace["step_size"][n_chunks - 1], settled, rtol=1e-6)
+    # the point source never leaves its walls
+    with h5py.File(nm.files.chains, "r") as h5:
+        center = read_param_history(h5, "ps_batch_model_0/model/center/value", s["num_chains"])
+    assert np.all(np.abs(center - nm.ps_center[0]) <= nm.ps_position_range * (1 + 1e-5))
     assert all(int(st) <= expected for st in trace["restart_step"])
     # the re-noise proposals: at every renoise_every steps before the hold, with a finite ratio per chain
     rn = np.asarray(trace["renoise_step"], dtype=int)

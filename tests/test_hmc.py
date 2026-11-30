@@ -27,6 +27,7 @@ from novamac.hmc import (
     make_predictor_runner,
     make_target,
     release_inverse_mass,
+    settled_step_size,
     strided_pixel_groups,
 )
 
@@ -89,6 +90,55 @@ def test_adapt_step_size_and_release_mass():
     out = adapt_step_size(eps, np.array([0.2, 0.65, 0.95]), target=0.65, tol=0.05, down=0.5, up=2.0)
     assert np.allclose(out, [0.5, 1.0, 2.0])
     assert np.allclose(release_inverse_mass(np.array([4.0, 0.0, -1.0]), np.array([9.0, 9.0, 9.0])), [0.25, 9.0, 9.0])
+
+
+def test_settled_step_size_is_the_median_of_the_steps_that_worked():
+    # windows x chains; chain 0 alternates across a stability edge and ends on the raise,
+    # chain 1 never reached the target, chain 2 reached it at two step sizes
+    steps = np.array([[1.0, 4.0, 1.0], [1.4, 2.0, 0.5], [1.0, 1.0, 3.0], [1.4, 0.5, 1.5]])
+    acc = np.array([[0.7, 0.1, 0.9], [0.0, 0.2, 0.1], [0.62, 0.3, 0.6], [0.01, 0.4, 0.2]])
+    out = settled_step_size(steps, acc, current=np.array([1.96, 0.25, 0.75]), target=0.65, tol=0.05)
+    assert np.allclose(out, [1.0, 0.25, 2.0])
+    assert np.allclose(settled_step_size(steps[:1], acc[:1], [9.0, 9.0, 9.0], 0.65, 0.05), [1.0, 9.0, 1.0])
+
+
+def test_walled_coordinate_samples_the_truncated_conditional(toy):
+    """A reflecting wall on a non-scene coordinate: the chain never leaves the
+    range and its draws are the conditional truncated to it."""
+    from scipy import stats
+
+    scene_mask = jnp.array([1.0, 1.0, 1.0, 1.0, 0.0])
+    pm, ps, A, ns = toy["prior_mean"], toy["prior_sd"], toy["A"], toy["noise_sd"]
+    target = make_target(toy["log_lik"], toy["log_prior"], sigma_fn, scene_mask, tweedie=False)
+    nuisance_log_prior = lambda x: -0.5 * (x[4] - pm[4]) ** 2 / ps[4] ** 2  # noqa: E731
+    # the conditional of x4 with the others held at the prior mean (the scene is never released below)
+    jj = np.sum(A**2, axis=1)
+    var = ns**2 + broaden_fn(0.0) * jj
+    prec = np.sum(A[:, 4] ** 2 / var) + 1 / ps[4] ** 2
+    rest = np.array(pm, np.float64)
+    rest[4] = 0.0
+    mean = (np.sum(A[:, 4] * (toy["y"] - A @ rest) / var) + pm[4] / ps[4] ** 2) / prec
+    sd = prec**-0.5
+    center, half = mean + 0.8 * sd, 1.0 * sd  # the range cuts both tails, the upper one harder
+    n, C = 32, 64
+    runner = make_chunk_runner(target, broaden_fn, sigma_fn, 3, n, 0.0, 0.0, nuisance_log_prior=nuisance_log_prior, nuisance_steps=3,
+                               wall_idx=np.array([4]), wall_center=np.array([center], np.float32), wall_half=np.array([half], np.float32))  # fmt: skip
+    x = jnp.tile(jnp.asarray(pm).at[4].set(center), (C, 1))
+    t_release = jnp.where(scene_mask > 0, -jnp.inf, jnp.inf)  # only the walled coordinate moves
+    zeros, draws, key = jnp.zeros(n, jnp.float32), [], jax.random.key(5)
+    for _ in range(10):
+        key, sub = jax.random.split(key)
+        x, tr = runner(jax.random.split(sub, C), x, jnp.full(C, 0.05), jnp.full(C, 1.2 * sd), jnp.ones(D), zeros, zeros, jnp.asarray(jj, jnp.float32),
+                       t_release, scene_mask)  # fmt: skip
+        draws.append(np.asarray(x[:, 4], np.float64))
+    assert np.allclose(np.asarray(x[:, :4]), pm[:4]), "the unreleased coordinates stay put"
+    draws = np.concatenate(draws[2:])
+    assert np.all(np.abs(draws - center) <= half * (1 + 1e-5)), "never outside the walls"
+    assert np.asarray(tr["accept_prob_nuis"]).mean() > 0.5, "reflection, not rejection, at the walls"
+    ref = stats.truncnorm((center - half - mean) / sd, (center + half - mean) / sd, loc=mean, scale=sd)
+    assert abs(draws.mean() - ref.mean()) < 5 * ref.std() / np.sqrt(len(draws))
+    assert abs(draws.std() / ref.std() - 1) < 0.1
+    assert stats.kstest(draws, ref.cdf).pvalue > 1e-3
 
 
 def test_strided_pixel_groups_partition():

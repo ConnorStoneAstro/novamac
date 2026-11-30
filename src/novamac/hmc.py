@@ -630,6 +630,9 @@ def make_chunk_runner(
     scene_idx=None,
     reuse_prior=False,
     carry_score=True,
+    wall_idx=None,
+    wall_center=None,
+    wall_half=None,
 ):
     """
     Build the jitted, chain-vmapped function that advances every chain by
@@ -705,9 +708,24 @@ def make_chunk_runner(
     t = 1 puts pixels beyond 88 at only 3.3 sigma). A hard wall without
     reflection would not do: with many pixels near the wall almost every
     proposal crosses it somewhere. Leave it at inf where the scene stays small.
+
+    wall_idx / wall_center / wall_half put the same reflecting walls on other
+    coordinates: x[wall_idx] stays within wall_center +- wall_half (arrays of
+    one length; the target is truncated to that range). The leapfrog of
+    whichever sub-step moves those coordinates reflects there as it does at
+    the scene's box, so the density and its gradient agree everywhere the
+    chain can be, which a clipped coordinate (caskade's two-sided `valid`,
+    clip with a straight-through gradient) does not give: beyond the clip the
+    density is flat while the gradient is not, and a chain that gets there
+    loses its acceptance. A coordinate that starts inside never leaves, so no
+    backstop in the density is needed.
     """
     L = num_integration_steps
     bound = jnp.asarray(max_abs_scene)
+    walls = wall_idx is not None and len(wall_idx) > 0
+    if walls:
+        wall_idx = jnp.asarray(wall_idx)
+        wall_center, wall_half = jnp.asarray(wall_center), jnp.asarray(wall_half)
     if reuse_prior and predictor:
         raise ValueError("reuse_prior needs predictor=False (t constant within the chunk)")
     seed_carry = reuse_prior or (predictor and carry_score)
@@ -753,9 +771,14 @@ def make_chunk_runner(
                     return (val, aux), jnp.zeros_like(y).at[nidx].set(g_nuis)
 
         def reflect_scene(x):
-            # scene coordinates folded back into the box (no-op when bound = inf);
-            # also returns which coordinates need their momentum flipped
-            return fold_into_box(x, bound, scene_mask)
+            # scene coordinates folded back into the box (no-op when bound = inf),
+            # walled coordinates into their range; also returns which
+            # coordinates need their momentum flipped
+            x, flip = fold_into_box(x, bound, scene_mask)
+            if walls:
+                inside, flip_w = fold_into_box(x[wall_idx] - wall_center, wall_half, jnp.ones_like(wall_half))
+                x, flip = x.at[wall_idx].set(inside + wall_center), flip.at[wall_idx].set(flip_w)
+            return x, flip
 
         def corrector(key, x, t, extra_var, inv_mass, active, step_size, n_leap, vg, vg0=None):
             """One HMC transition on the coordinates in `active` with step size
@@ -956,6 +979,27 @@ def adapt_step_size(step_size, acceptance, target=0.65, tol=0.05, down=0.7, up=1
     acceptance = np.asarray(acceptance, dtype=float)
     return np.where(acceptance < target - tol, step_size * down,
                     np.where(acceptance > target + tol, step_size * up, step_size))  # fmt: skip
+
+
+def settled_step_size(step_sizes, acceptances, current, target=0.65, tol=0.05):
+    """Step size to keep once the adaptation stops, per chain: the median of
+    the step sizes that reached the target (acceptance >= target - tol) over
+    the given adaptation windows, (windows, chains) each; `current` for a
+    chain where none did.
+
+    adapt_step_size is a bang-bang controller: near a stability edge it
+    alternates between a step that works and one a factor `up` larger that
+    does not, so the value it happens to hold when the adaptation stops is the
+    too-large one for a chain whose last window went well, and that chain
+    then rejects every proposal for as long as the kernel stays fixed."""
+    step_sizes, acceptances = np.asarray(step_sizes, dtype=float), np.asarray(acceptances, dtype=float)
+    good = acceptances >= target - tol
+    ranked = np.sort(np.where(good, step_sizes, np.inf), axis=0)  # the good ones first, per chain
+    n = good.sum(axis=0)
+    lo, hi = np.maximum((n - 1) // 2, 0), np.maximum(n // 2, 0)
+    cols = np.arange(step_sizes.shape[1])
+    median = 0.5 * (ranked[lo, cols] + ranked[hi, cols])
+    return np.where(n > 0, median, np.asarray(current, dtype=float))
 
 
 def release_inverse_mass(curvature, fallback):
