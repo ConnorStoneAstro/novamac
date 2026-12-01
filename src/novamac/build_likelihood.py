@@ -35,6 +35,7 @@ def build_likelihood(
     name: str = "model",
     print_graph: bool = False,
     target_names: list = None,
+    ps_upsample: int = None,  # ()
 ):
     """
     Shape legend:
@@ -62,7 +63,9 @@ def build_likelihood(
     - psf_Rd: The Moffat PSF scale radius Rd for each image (N,)
     - psf_q: The Moffat PSF axis ratio q for each image (N,)
     - psf_PA: The Moffat PSF position angle PA for each image (N,)
-    - psf_upsample: The PSF upsample factor, 1 means same pixelscale as data, 2 means twice the resolution (pixelscale / 2)
+    - psf_upsample: The PSF upsample factor, 1 means same pixelscale as data, 2 means twice the resolution (pixelscale / 2).
+      It is the resolution of the whole render: the scene is sampled on that grid, convolved with the PSF image there
+      and binned to the data pixels.
     - Hp: The height of the PSF image in pixels (before upsampling)
     - Wp: The width of the PSF image in pixels (before upsampling)
     - ps_center0: The initial center position of the point source(s), in tangent plane (P, 2)
@@ -79,6 +82,11 @@ def build_likelihood(
     - name: The name of the model (str)
     - print_graph: Whether to print the model parameter directed acyclic graph to a PDF file (bool)
     - target_names: Optional list of names for the target images, default is None which will use "target_0", "target_1", etc. (list of str)
+    - ps_upsample: The upsample factor of the PSF image the point source(s) are placed with, default None for psf_upsample.
+      A point source is put at its sub-pixel position by bilinear interpolation of the PSF image, which flattens the
+      peak: at 3x the rendered source is 0.3 to 1.5% of its peak pixel below the Moffat (more in good seeing) and a fit
+      with the exact PSF returns 0.1 to 0.6% less flux; at 9x that is 0.02 to 0.06%, at 15x 0.01 to 0.02%. A larger
+      value costs (ps_upsample / psf_upsample)^2 more interpolations per point source and leaves the scene's render as it is.
 
     Returns:
     - model: The full constructed AstroPhot model
@@ -135,23 +143,39 @@ def build_likelihood(
         ap.Param("e2", e2_0, shape=(), dynamic=True, description="PSF ellipticity component e sin(2 PA)"),
     ]  # fmt: skip
     as_moffat = lambda p, k: shape_to_moffat(p.n.value, p.fwhm.value, p.e1.value, p.e2.value, xp=jnp)[k]  # noqa: E731
-    psf_model = ap.Model(
-        name="psf_model",
-        model_type="moffat ellipse psf model",
-        n=psf_n,
-        Rd=lambda p: as_moffat(p, 0),
-        q=lambda p: as_moffat(p, 1),
-        PA=lambda p: as_moffat(p, 2),
-        sampling_mode="simpsons",
-        integrate_mode="none",
-        target=ap.PSFImage(
-            data=np.zeros((Hp * psf_upsample, Wp * psf_upsample)), upsample=psf_upsample
-        ),
-    )
-    for pointer in (psf_model.Rd, psf_model.q, psf_model.PA):
-        pointer.n = psf_model.n
-        for param in psf_shape_params:
-            setattr(pointer, param.name, param)
+
+    def moffat_psf(name, upsample, n):
+        """The Moffat PSF as an image `upsample` times finer than the data,
+        every fine pixel integrated with Simpson's rule."""
+        psf = ap.Model(
+            name=name,
+            model_type="moffat ellipse psf model",
+            n=n,
+            Rd=lambda p: as_moffat(p, 0),
+            q=lambda p: as_moffat(p, 1),
+            PA=lambda p: as_moffat(p, 2),
+            sampling_mode="simpsons",
+            integrate_mode="none",
+            target=ap.PSFImage(data=np.zeros((Hp * upsample, Wp * upsample)), upsample=upsample),
+        )
+        return psf
+
+    def link_shape(psf, n):
+        for pointer in (psf.Rd, psf.q, psf.PA):
+            pointer.n = n
+            for param in psf_shape_params:
+                setattr(pointer, param.name, param)
+
+    psf_model = moffat_psf("psf_model", psf_upsample, psf_n)
+    link_shape(psf_model, psf_model.n)
+    # The point source(s) can be placed with a finer image of the same PSF
+    # (ps_upsample): the same four parameters, rendered again.
+    if ps_upsample is None or int(ps_upsample) == int(psf_upsample):
+        ps_psf_model = psf_model
+    else:
+        ps_psf_model = moffat_psf("ps_psf_model", int(ps_upsample), lambda p: p.psf_n.value)
+        ps_psf_model.n.psf_n = psf_model.n
+        link_shape(ps_psf_model, psf_model.n)
 
     # Construct Models
     # ----------------------------------------------------------------
@@ -233,7 +257,7 @@ def build_likelihood(
             target=batch_target.images[0],
             integrate_mode="none",
             sampling_mode="simpsons",
-            psf=psf_model,
+            psf=ps_psf_model,
         )
         ps_model.flux.allflux = allflux
         ps_model.flux.template_indicator = template_indicator

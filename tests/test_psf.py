@@ -106,3 +106,50 @@ def test_psf_is_sampled_in_n_fwhm_e1_e2(prior_dir, tmp_path):
     for idx, step, width in ((i_n, 0.1, w["psf_n"]), (i_f, 0.03, w["psf_fwhm"]), (i_e1, 0.02, w["psf_e"]), (i_e2, -0.015, w["psf_e"])):
         for j in (0, N - 1):
             assert float(log_prior(x.at[idx[j]].add(step), 0.0)) - lp0 == pytest.approx(-0.5 * (step / width) ** 2, rel=2e-2, abs=2e-2)
+
+
+def test_ps_upsample_places_the_point_source_more_accurately():
+    """A point source is placed by interpolating the PSF image, which
+    flattens its peak. ps_upsample renders that image finer for the point
+    source alone: the source approaches the pixel-integrated Moffat, with the
+    same parameters and the same scene render."""
+    from novamac import build_likelihood
+
+    N, size, P = 2, 15, 9
+    n, Rd, q, PA = 3.0, 1.5, 0.9, 0.4  # FWHM 3.1 px
+    center = np.array([[0.31, -0.17]])  # data pixels are 1 arcsec: 0.31 px right, 0.17 px down of the central pixel
+    r, c = np.mgrid[:size, :size]
+    scene = 5.0 * np.exp(-np.hypot(c - 7.0, r - 7.0) / 2.0)
+
+    def render(ps_upsample, flux):
+        m = build_likelihood(
+            band="g", psf_upsample=1, ps_upsample=ps_upsample, Hp=P, Wp=P, pix_scale=1.0, data=np.zeros((N, size, size)),
+            weight=np.ones((N, size, size)), mask=np.zeros((N, size, size), bool), is_template=np.zeros(N, bool),
+            crpix=np.full((N, 2), (size - 1) / 2), crtan=np.zeros((N, 2)), crval=np.zeros(2), CD=np.stack([np.eye(2)] * N),
+            psf_n=np.full(N, n), psf_Rd=np.full(N, Rd), psf_q=np.full(N, q), psf_PA=np.full(N, PA), ps_center0=center,
+            ps_flux0=np.full((1, N), flux), sky_I0=np.zeros(N), pix_init=scene, var=None, zp=22.5,
+        )  # fmt: skip
+        m.models.ps_batch_model_0.model.flux.allflux.value = np.full(N, flux)
+        return np.asarray(m().flatten("data")).reshape(N, size, size)[0], sorted(p.name for p in m.dynamic_params)
+
+    # the Moffat integrated over each pixel on a fine midpoint grid, cut off at the PSF stamp and of unit sum over it
+    s = 41
+    off = (np.arange(size * s) + 0.5) / s - 0.5
+    dc, dr = np.meshgrid(off - (size - 1) / 2 - center[0, 0], off - (size - 1) / 2 - center[0, 1])
+    u, v = dc * np.sin(PA) - dr * np.cos(PA), dc * np.cos(PA) + dr * np.sin(PA)
+    fine = (1 + (u**2 + (v / q) ** 2) / Rd**2) ** -n * ((np.abs(dc) <= P / 2) & (np.abs(dr) <= P / 2))
+    exact = fine.reshape(size, s, size, s).sum(axis=(1, 3))
+    exact /= exact.sum()
+
+    host, names = render(None, 1e-9)
+    error = {}
+    for up in (None, 1, 5, 15):
+        image, names_up = render(up, 1e3)
+        assert names_up == names  # the finer PSF image shares the PSF parameters
+        point = (image - host) / 1e3
+        core = exact > 0.05 * exact.max()
+        error[up] = np.abs(point - exact)[core].max() / exact.max()
+    assert error[None] == error[1]  # the default is the scene's resolution
+    assert error[1] > 0.01  # at the data resolution the peak is visibly flattened
+    assert error[5] < 0.3 * error[1] and error[15] < 0.3 * error[5]
+    assert error[15] < 4e-3

@@ -533,6 +533,7 @@ class Novamac:
         mask=None,
         psf_shape=None,
         psf_upsample=1,
+        ps_upsample=None,
         ps_flux=None,
         sky=None,
         sky_err=None,
@@ -566,6 +567,10 @@ class Novamac:
           psf_shape, psf_upsample   footprint of the rendered PSF in data pixels (default: the PSF
                                     images' size, else 15 x 15) and the oversampling of the PSF
                                     (images and model alike)
+          ps_upsample               oversampling of the PSF image the point source is placed with
+                                    (default: psf_upsample). Placing it interpolates the image, which
+                                    biases the flux low by 0.1 to 0.6% at 3x and 0.01 to 0.02% at 15x
+                                    (build_likelihood)
           zeropoint                 AB zero point of the data: 1 data unit = 10^((8.90 - zp) / 2.5) Jy
           ps_center (P, 2)          initial tangent-plane position of the point source(s), arcsec
           prior                     host prior checkpoint directory, or a loaded host_prior.Prior
@@ -626,6 +631,7 @@ class Novamac:
         self.crval = np.asarray(crval, dtype=float)
         self.CD = np.asarray(CD, dtype=float)
         self.psf_upsample = int(psf_upsample)
+        self.ps_upsample = None if ps_upsample is None else int(ps_upsample)
         given = [a is not None for a in (psf_n, psf_Rd, psf_q, psf_PA)]
         if psf_images is not None:
             if any(given):
@@ -782,7 +788,7 @@ class Novamac:
             "psf_upsample": self.psf_upsample, "Hp": self.psf_shape[0], "Wp": self.psf_shape[1],
             "ps_center0": self.ps_center, "ps_flux0": None if self.ps_flux is None else np.clip(np.abs(self.ps_flux), 1e-30, None),
             "sky_I0": self.sky, "pix_scale": self.scene_pixel_scale, "pix_init": scene, "scene_scale0": self.scene_scale0,
-            "zp": self.zeropoint, "target_names": self.target_names,
+            "zp": self.zeropoint, "target_names": self.target_names, "ps_upsample": self.ps_upsample,
         }  # fmt: skip
         return self
 
