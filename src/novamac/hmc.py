@@ -210,7 +210,7 @@ def make_sigma_fn(sde):
 MAX_LOG_BROADENING = 60.0
 
 
-def make_broadening_fn(sde, data_std=None):
+def make_broadening_fn(sde, data_std=None, table=None):
     """
     broaden(t) = exp(v(t)) - 1: the factor multiplying jj in the likelihood's
     extra variance (see the module docstring), the second moment of a
@@ -221,20 +221,26 @@ def make_broadening_fn(sde, data_std=None):
     Tweedie-denoised scene (see make_target) and what is left is the
     denoiser's residual uncertainty, approximated as in PiGDM by
     v(t) = sigma^2 s^2 / (sigma^2 + s^2) with s the prior's data scale;
-    v -> sigma^2 at small sigma and saturates at s^2.
+    v -> sigma^2 at small sigma and saturates at s^2. With `table`
+    (sigmas, v) the tabulated v is used instead (make_log_variance_fn).
     """
-    log_variance = make_log_variance_fn(sde, data_std)
+    log_variance = make_log_variance_fn(sde, data_std, table)
     # zero at t = 0: the hold samples the plain likelihood (the Tweedie shift
     # and the mean correction switch off there too), not one broadened by
     # the residual sigma_min noise
     return lambda t: jnp.where(t > 0, jnp.expm1(jnp.minimum(log_variance(t), MAX_LOG_BROADENING)), 0.0)
 
 
-def make_log_variance_fn(sde, data_std=None):
+def make_log_variance_fn(sde, data_std=None, table=None):
     """v(t): the residual log-variance of the scene the likelihood sees
     (see make_broadening_fn): sigma(t)^2, or the Tweedie residual
-    sigma^2 s^2 / (sigma^2 + s^2) with `data_std` given."""
+    sigma^2 s^2 / (sigma^2 + s^2) with `data_std` given, or a measured one
+    with `table` = (sigmas, v) (sampler.calibrate_tweedie_variance),
+    interpolated in log sigma - log v and held constant beyond its ends."""
     sigma_fn = make_sigma_fn(sde)
+    if table is not None:
+        log_sig, log_v = (jnp.asarray(np.log(np.asarray(a, dtype=np.float64)), dtype=jnp.float32) for a in table)
+        return lambda t: jnp.exp(jnp.interp(jnp.log(sigma_fn(t)), log_sig, log_v))
 
     def log_variance(t):
         s2 = sigma_fn(t) ** 2
@@ -243,6 +249,16 @@ def make_log_variance_fn(sde, data_std=None):
         return s2 * data_std**2 / (s2 + data_std**2)
 
     return log_variance
+
+
+def make_jacobian_factor_fn(sde, table):
+    """The scalar denoiser Jacobian that goes with a tabulated residual
+    variance: v(t) / sigma_t^2, at most 1. The denoiser's Jacobian is the
+    covariance of the clean scene given the noisy one over sigma^2, so this is
+    what s_a^2 / (sigma_t^2 + s_a^2) is for a Gaussian prior, with the
+    variance measured instead of assumed."""
+    sigma_fn, log_variance = make_sigma_fn(sde), make_log_variance_fn(sde, None, table)
+    return lambda t: jnp.minimum(1.0, log_variance(t) / sigma_fn(t) ** 2)
 
 
 # The annealing target
@@ -273,7 +289,9 @@ class Target:
       "scalar"    J = s_a^2 / (sigma_t^2 + s_a^2) on the scene, the Jacobian
                   of the denoiser of a Gaussian prior of scale s_a
                   (`jacobian_sigma`; PiGDM's assumption, the one the
-                  broadening makes too). Also free. Suppresses the
+                  broadening makes too), or `jacobian_fn`(t) when given
+                  (make_jacobian_factor_fn: the factor that goes with a
+                  measured residual variance). Also free. Suppresses the
                   likelihood force at large sigma_t, where the identity
                   overstates it by sigma_t^2 / s_a^2.
       "exact"     adds the missing term sigma^2 * H v, one Hessian-vector
@@ -296,7 +314,7 @@ class Target:
     """
 
     def __init__(self, log_lik, log_prior, sigma_fn, scene_mask, tweedie=True, jacobian="identity", log_var_fn=None, jacobian_sigma=None,
-                 lik_scene=None, scene_idx=None, nuisance_idx=None):
+                 lik_scene=None, scene_idx=None, nuisance_idx=None, jacobian_fn=None):
         self.log_lik, self.log_prior, self.sigma_fn = log_lik, log_prior, sigma_fn
         # with lik_scene (make_scene_log_lik) the likelihood force is taken with
         # respect to the scene coordinates only (zero elsewhere): for the scene
@@ -310,9 +328,10 @@ class Target:
             jacobian = "exact" if jacobian else "identity"
         if jacobian not in JACOBIANS:
             raise ValueError(f"jacobian must be one of {JACOBIANS}, got {jacobian!r}")
-        if jacobian == "scalar" and not (jacobian_sigma is not None and float(jacobian_sigma) > 0):
-            raise ValueError("the scalar Jacobian needs jacobian_sigma > 0")
+        if jacobian == "scalar" and jacobian_fn is None and not (jacobian_sigma is not None and float(jacobian_sigma) > 0):
+            raise ValueError("the scalar Jacobian needs jacobian_sigma > 0 or a jacobian_fn")
         self.jacobian, self.jacobian_sigma = jacobian, None if jacobian_sigma is None else float(jacobian_sigma)
+        self.jacobian_fn = jacobian_fn
         self.log_var_fn = log_var_fn
         self.prior_vg = jax.value_and_grad(log_prior)
         self.lik_vg = jax.value_and_grad(log_lik)
@@ -373,9 +392,12 @@ class Target:
 
     def jacobian_factor(self, t):
         """s_a^2 / (sigma_t^2 + s_a^2): the scalar Jacobian of the denoiser of a
-        Gaussian prior of scale s_a (1 for the other choices)."""
+        Gaussian prior of scale s_a, or jacobian_fn(t) when that was given
+        (1 for the other choices)."""
         if self.jacobian != "scalar":
             return jnp.ones_like(jnp.asarray(t, dtype=jnp.float32))
+        if self.jacobian_fn is not None:
+            return self.jacobian_fn(t)
         s2 = self.jacobian_sigma**2
         return s2 / (self.sigma_fn(t) ** 2 + s2)
 
@@ -393,8 +415,9 @@ class Target:
 
 
 def make_target(log_lik, log_prior, sigma_fn, scene_mask, tweedie=True, jacobian="identity", log_var_fn=None, jacobian_sigma=None,
-                lik_scene=None, scene_idx=None, nuisance_idx=None):
-    return Target(log_lik, log_prior, sigma_fn, scene_mask, tweedie, jacobian, log_var_fn, jacobian_sigma, lik_scene, scene_idx, nuisance_idx)
+                lik_scene=None, scene_idx=None, nuisance_idx=None, jacobian_fn=None):
+    return Target(log_lik, log_prior, sigma_fn, scene_mask, tweedie, jacobian, log_var_fn, jacobian_sigma, lik_scene, scene_idx, nuisance_idx,
+                  jacobian_fn)  # fmt: skip
 
 
 # Jacobian diagonal

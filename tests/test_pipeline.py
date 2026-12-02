@@ -219,6 +219,29 @@ def test_prior_t_min_remaps_the_prior_time(tmp_path, prior_dir, synthetic):
         Novamac(prior=prior_dir, out_dir=tmp_path / "bad", name="syn_g", **dict(FAST_SETTINGS, prior_t_min=1.0), **inputs).build_model()
 
 
+def test_measured_tweedie_variance_run(tmp_path, prior_dir, synthetic):
+    """tweedie_variance="data": the residual variance of the denoised scene
+    is measured on prior samples at setup, per scene pixel and in the model
+    images, logged in the trace and used by the broadening and the scalar
+    Jacobian; the run completes with it."""
+    inputs, _ = synthetic
+    settings = dict(FAST_SETTINGS, tweedie_variance="data", tweedie_variance_samples=3, tweedie_variance_sigmas=4, tweedie_variance_steps=4)
+    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g", **settings, **inputs)
+    trace = nm.sample()
+    _check_run(nm, trace)
+    sig = trace["tweedie_variance_sigma"]
+    assert str(trace["tweedie_variance"]) == "data" and len(sig) == 4
+    assert sig[-1] == pytest.approx(FAST_SETTINGS["sigma_start"], rel=1e-4) and np.all(np.diff(sig) > 0)
+    for k in ("pixel", "data", "value"):
+        v = trace[f"tweedie_variance_{k}"]
+        assert v.shape == (4,) and np.all(np.isfinite(v)) and np.all(v > 0) and np.all(np.diff(v) >= 0)
+    assert np.array_equal(trace["tweedie_variance_value"], trace["tweedie_variance_data"])
+    # a scene pixel cannot be left with more than the noise it was given plus the prior's own spread
+    assert np.all(trace["tweedie_variance_pixel"] < 10.0 * (sig**2 + 1.0))
+    with pytest.raises(ValueError, match="tweedie_variance"):
+        Novamac(prior=prior_dir, out_dir=tmp_path / "bad", name="syn_g", **dict(FAST_SETTINGS, tweedie_variance="bogus"), **inputs).sample()
+
+
 def test_predictor_only_ramps_below_a_t_threshold(tmp_path, prior_dir, synthetic):
     """ramp_predictor_below: only the ramps starting at or below it are
     predictor-only, the ones above keep the corrector; with prior_t_min set."""

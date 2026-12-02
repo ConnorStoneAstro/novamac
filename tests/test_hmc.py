@@ -443,6 +443,43 @@ def test_scalar_jacobian_is_exact_for_an_isotropic_gaussian_prior(toy):
         make_target(toy["log_lik"], log_prior, sigma_fn, mask, True, "bogus")
 
 
+def test_tabulated_variance_reproduces_the_formula_it_was_tabulated_from(toy):
+    """A (sigma, v) table of the Gaussian-prior residual variance gives the
+    formula's broadening, mean correction and scalar Jacobian back; the
+    Jacobian factor that goes with a table is v / sigma^2, at most 1."""
+    from novamac.hmc import make_jacobian_factor_fn, make_log_variance_fn
+
+    class SDE:
+        sigma_min, sigma_max = 0.01, 10.0
+
+    s_a = 1.5
+    sig = np.geomspace(0.01, 10.0, 200)
+    table = (sig, sig**2 * s_a**2 / (sig**2 + s_a**2))
+    formula, tabulated = make_log_variance_fn(SDE(), s_a), make_log_variance_fn(SDE(), s_a, table)
+    b_formula, b_table = make_broadening_fn(SDE(), s_a), make_broadening_fn(SDE(), s_a, table)
+    factor = make_jacobian_factor_fn(SDE(), table)
+    sde_sigma = lambda t: 0.01 * (10.0 / 0.01) ** t  # noqa: E731
+    for t in (1.0, 0.63, 0.3, 0.05):
+        assert float(tabulated(t)) == pytest.approx(float(formula(t)), rel=1e-3)
+        assert float(b_table(t)) == pytest.approx(float(b_formula(t)), rel=2e-3)
+        assert float(factor(t)) == pytest.approx(s_a**2 / (sde_sigma(t) ** 2 + s_a**2), rel=1e-3)
+    assert float(b_table(0.0)) == 0.0
+    # a variance above sigma^2 cannot raise the Jacobian above the identity
+    assert float(make_jacobian_factor_fn(SDE(), (sig, 4.0 * sig**2))(0.5)) == 1.0
+    # in the target: the scalar force is the identity force times the tabulated factor
+    mu = jnp.asarray(toy["prior_mean"])
+    log_prior = lambda x, t: -0.5 * jnp.sum((x - mu) ** 2 / (s_a**2 + sigma_fn(t) ** 2))  # noqa: E731
+    half = (sig, 0.5 * table[1])
+    fn = make_jacobian_factor_fn(type("S", (), {"sigma_min": float(sigma_fn(0.0)), "sigma_max": float(sigma_fn(1.0))})(), half)
+    mask = jnp.ones(D)
+    scalar = make_target(toy["log_lik"], log_prior, sigma_fn, mask, True, "scalar", jacobian_fn=fn)
+    identity = make_target(toy["log_lik"], log_prior, sigma_fn, mask, True, "identity")
+    x = jnp.asarray(toy["x_true"]) + 0.3
+    for t in (0.9, 0.4):
+        assert np.allclose(np.asarray(scalar.parts(x, t, broaden_fn(t))[2]), float(fn(t)) * np.asarray(identity.parts(x, t, broaden_fn(t))[2]), rtol=1e-5)
+        assert float(scalar.jacobian_factor(t)) == pytest.approx(float(fn(t)))
+
+
 def test_predictor_runner_is_the_prior_flow_and_leaves_the_rest_alone(toy):
     """With eta = 0 the predictor-only runner integrates the probability-flow
     ODE of the toy's Gaussian prior N(pm, ps^2 + sigma_t^2), whose exact flow

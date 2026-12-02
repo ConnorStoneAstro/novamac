@@ -32,7 +32,7 @@ import numpy as np
 from . import _backend
 from ._backend import DTYPE
 from .build_prior import training_floor
-from .hmc import make_broadening_fn, make_chunk_runner, make_log_parts, make_log_variance_fn, make_sigma_fn, make_target, sampler_sde
+from .hmc import make_broadening_fn, make_chunk_runner, make_jacobian_factor_fn, make_log_parts, make_log_variance_fn, make_sigma_fn, make_target, sampler_sde
 from .products import load_chain_state, num_saved_states, read_scene_history
 from .sampler import calibrate_prior_offset, parameter_blocks
 from .utils import log
@@ -116,7 +116,9 @@ def diagnose_stall(nm, n_last=4):
     sde = sampler_sde(model)
     data_std = nm.prior.config["sde"].get("data_std")
     tweedie = bool(trace["tweedie"])
-    sigma_fn, broaden_fn = make_sigma_fn(sde), make_broadening_fn(sde, float(data_std) if tweedie else None)
+    # a measured residual variance (tweedie_variance), as the sampler used it
+    variance_table = (trace["tweedie_variance_sigma"], trace["tweedie_variance_value"]) if "tweedie_variance_value" in trace else None
+    sigma_fn, broaden_fn = make_sigma_fn(sde), make_broadening_fn(sde, float(data_std) if tweedie else None, variance_table)
     jj = jnp.asarray(trace["jj_diag"], DTYPE)
 
     # 1. adaptation state over the last windows
@@ -154,11 +156,12 @@ def diagnose_stall(nm, n_last=4):
     if not settings.get("likelihood", True):
         log_lik = jax.jit(lambda x, extra_var: jnp.zeros((), dtype=x.dtype))
     # the target exactly as the sampler built it: Tweedie, the mean correction and the Jacobian choice
-    log_var_fn = make_log_variance_fn(sde, float(data_std) if tweedie else None) if bool(trace.get("mean_correction", False)) else None
+    log_var_fn = make_log_variance_fn(sde, float(data_std) if tweedie else None, variance_table) if bool(trace.get("mean_correction", False)) else None
     jacobian = settings.get("tweedie_jacobian", "exact" if settings.get("tweedie_exact_jacobian", False) else nm.tweedie_jacobian)
     jacobian_sigma = settings.get("tweedie_jacobian_sigma", nm.tweedie_jacobian_sigma)
     target = make_target(log_lik, log_prior, sigma_fn, jnp.asarray(scene_mask, DTYPE), tweedie, jacobian, log_var_fn,
-                         float(data_std) if jacobian_sigma is None else jacobian_sigma)  # fmt: skip
+                         float(data_std) if jacobian_sigma is None else jacobian_sigma,
+                         jacobian_fn=make_jacobian_factor_fn(sde, variance_table) if variance_table is not None else None)  # fmt: skip
     out(f"target: tweedie {tweedie}, mean correction {log_var_fn is not None}, likelihood {settings.get('likelihood', True)}")
     finals = []
     with h5py.File(nm.files.chains, "r") as h5:

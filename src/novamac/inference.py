@@ -89,6 +89,7 @@ from .hmc import (
     make_predictor_runner,
     make_linear_gibbs_fn,
     make_log_parts,
+    make_jacobian_factor_fn,
     make_log_variance_fn,
     make_nuisance_log_lik,
     make_scene_log_lik,
@@ -116,6 +117,7 @@ from .sampler import (
     accept_copy,
     build_schedule,
     calibrate_prior_offset,
+    calibrate_tweedie_variance,
     find_initial_step_size,
     flat_data_weight,
     linear_coordinates,
@@ -379,6 +381,21 @@ class Novamac:
     tweedie = True
     tweedie_jacobian = "scalar"
     tweedie_jacobian_sigma = None
+    # The residual variance v(sigma) of the denoised scene, used by the
+    # broadening and, as v / sigma^2, by the scalar Jacobian. "formula": the
+    # Gaussian-prior value above. Or measured at setup on the prior's own
+    # samples noised and denoised (sampler.calibrate_tweedie_variance,
+    # tweedie_variance_samples scenes drawn with tweedie_variance_steps Heun
+    # steps, tweedie_variance_sigmas values of sigma up to the start):
+    # "pixel", the mean squared error of a scene pixel, or "data", the value
+    # that reproduces the error of the rendered images of this object's
+    # cutouts (the denoiser's errors are correlated under a PSF footprint, so
+    # the two differ by a large factor). With a measured variance
+    # tweedie_jacobian_sigma is not used.
+    tweedie_variance = "formula"
+    tweedie_variance_samples = 16
+    tweedie_variance_sigmas = 12
+    tweedie_variance_steps = 128
     # Render the scene at x - v_t/2 inside the likelihood, v_t the residual
     # log-variance the broadening uses (hmc.Target): the data constrain the local
     # average of exp(x), which is exp(mu + v/2) for a field with log-mean mu and
@@ -996,14 +1013,6 @@ class Novamac:
         data_std = self.prior.config["sde"].get("data_std")
         if tweedie and data_std is None:
             raise ValueError("tweedie needs the prior's data_std (sde.data_std in its config.json)")
-        broaden_fn = make_broadening_fn(
-            sde, float(data_std) if tweedie else None
-        )  # extra variance = broaden_fn(t) * diag(JJ^T)
-        log_var_fn = (
-            make_log_variance_fn(sde, float(data_std) if tweedie else None)
-            if (self.mean_correction and not no_likelihood)
-            else None
-        )
         from_noise = no_likelihood and self.prior_only_from_noise
         t_start = 1.0 if from_noise else start_time(sde, self.sigma_start)
         log(
@@ -1046,6 +1055,49 @@ class Novamac:
                 + (f"; the prior takes its pixel_offset off {mult:g} times per pixel, so it is passed 1/{mult:g} of this" if mult != 1 else "")
                 + ")"
             )
+        # the analytic Jacobian diagonals of the scene (jacobian.SceneJacobian):
+        # evaluated at the initial scene further down, and by the variance
+        # calibration here
+        jac = None
+        if not no_likelihood:
+            with Timer("Jacobian diagonals: geometry (analytic, includes compile)", timings):
+                jac = SceneJacobian(
+                    self.crpix, self.crtan, self.CD, self.ps_center[0], self.scene_pixel_scale, pix.I.shape, self.data.shape[1:],
+                    self.weight, self.mask, self.psf_n, self.psf_Rd, self.psf_q, self.psf_PA, self.psf_shape, sub=self.psf_upsample,
+                )  # fmt: skip
+        # the residual variance of the denoised scene: the Gaussian-prior
+        # formula or a table measured on the prior's samples (tweedie_variance)
+        if self.tweedie_variance not in ("formula", "pixel", "data"):
+            raise ValueError(f"tweedie_variance must be 'formula', 'pixel' or 'data', got {self.tweedie_variance!r}")
+        variance_table, variance_cal = None, None
+        if tweedie and self.tweedie_variance != "formula":
+            rng, key_var = jax.random.split(rng)
+            sig_cal = np.geomspace(float(sde.sigma_min), max(float(sigma_fn(t_start)), 2.0 * float(sde.sigma_min)), int(self.tweedie_variance_sigmas))
+            with Timer("Tweedie residual variance calibration (includes compile)", timings):
+                variance_cal = calibrate_tweedie_variance(
+                    model, images, x0, scene_idx, sig_cal, key_var, jac, float(pix.scale.npvalue), ((self.weight > 0) & ~np.asarray(self.mask, dtype=bool)).ravel(),
+                    int(self.tweedie_variance_samples), int(self.tweedie_variance_steps),
+                )  # fmt: skip
+            variance_table = (variance_cal["sigma"], variance_cal[self.tweedie_variance])
+            if not (np.all(np.isfinite(variance_table[1])) and np.all(variance_table[1] > 0)):
+                raise RuntimeError(f"{self.name}: the measured Tweedie residual variance is not finite and positive: {variance_table[1]}")
+            log(
+                f"Tweedie residual variance measured on {self.tweedie_variance_samples} prior samples ('{self.tweedie_variance}' in use); "
+                "sigma: formula | per scene pixel | in the model images (median over samples)"
+            )
+            for i, sg in enumerate(variance_cal["sigma"]):
+                log(
+                    f"  {sg:8.4g}: {sg**2 * float(data_std) ** 2 / (sg**2 + float(data_std) ** 2):9.4g} | {variance_cal['pixel'][i]:9.4g} | "
+                    f"{variance_cal['data'][i]:9.4g} ({variance_cal['data_median'][i]:.4g})"
+                )
+        broaden_fn = make_broadening_fn(
+            sde, float(data_std) if tweedie else None, variance_table
+        )  # extra variance = broaden_fn(t) * diag(JJ^T)
+        log_var_fn = (
+            make_log_variance_fn(sde, float(data_std) if tweedie else None, variance_table)
+            if (self.mean_correction and not no_likelihood)
+            else None
+        )
         scene_mask = np.zeros(dim)
         scene_mask[scene_idx] = 1.0
         jacobian_sigma = (
@@ -1053,6 +1105,7 @@ class Novamac:
             if tweedie and self.tweedie_jacobian == "scalar"
             else None
         )
+        jacobian_fn = make_jacobian_factor_fn(sde, variance_table) if variance_table is not None else None
         target = make_target(
             log_lik,
             log_prior,
@@ -1062,12 +1115,13 @@ class Novamac:
             self.tweedie_jacobian,
             log_var_fn,
             jacobian_sigma,
+            jacobian_fn=jacobian_fn,
         )
         # the scene step's target: the likelihood force on the scene only (the
         # same density; make_score_fn and the curvature probes keep `target`)
         target_scene = (
             make_target(log_lik, log_prior, sigma_fn, as_dev(scene_mask), tweedie, self.tweedie_jacobian, log_var_fn, jacobian_sigma,
-                        lik_scene=log_lik_scene, scene_idx=scene_idx, nuisance_idx=nuisance_idx)
+                        lik_scene=log_lik_scene, scene_idx=scene_idx, nuisance_idx=nuisance_idx, jacobian_fn=jacobian_fn)
             if log_lik_scene is not None
             else target
         )  # fmt: skip
@@ -1086,12 +1140,20 @@ class Novamac:
         if tweedie:
             log(
                 f"Tweedie: likelihood evaluated at x + sigma_t^2 * prior score on the scene for t > 0 (plain at t = 0); "
-                f"broadening uses sigma^2 s^2 / (sigma^2 + s^2) with s = {float(data_std):.3g}"
+                + (
+                    f"broadening uses sigma^2 s^2 / (sigma^2 + s^2) with s = {float(data_std):.3g}"
+                    if variance_table is None
+                    else f"broadening uses the measured residual variance ('{self.tweedie_variance}')"
+                )
                 + {
                     "exact": "; exact denoiser Jacobian in the force",
                     "identity": "; identity Jacobian in the force",
-                    "scalar": f"; scalar denoiser Jacobian s_a^2 / (sigma_t^2 + s_a^2) in the force, s_a = {jacobian_sigma:.3g} "
-                    f"(factor {float(target.jacobian_factor(t_start)):.3g} at t_start)",
+                    "scalar": (
+                        f"; scalar denoiser Jacobian s_a^2 / (sigma_t^2 + s_a^2) in the force, s_a = {jacobian_sigma or 0:.3g} "
+                        if jacobian_fn is None
+                        else "; scalar denoiser Jacobian v / sigma_t^2 in the force "
+                    )
+                    + f"(factor {float(target.jacobian_factor(t_start)):.3g} at t_start)",
                 }[self.tweedie_jacobian]
             )
         pflow_reference = None
@@ -1156,16 +1218,12 @@ class Novamac:
         # Gauss-Newton curvature for the mass matrix (both refreshed after the
         # warmup and at every plateau start below, mass_refresh)
         # ----------------------------------------------------------------
-        jac, scene_curvature = None, None
+        scene_curvature = None
         scale0 = float(pix.scale.npvalue)
         if no_likelihood:
             jj = jnp.zeros(int(np.prod(self.data.shape)), dtype=DTYPE)
         else:
             with Timer("Jacobian diagonals (analytic, includes compile)", timings):
-                jac = SceneJacobian(
-                    self.crpix, self.crtan, self.CD, self.ps_center[0], self.scene_pixel_scale, pix.I.shape, self.data.shape[1:],
-                    self.weight, self.mask, self.psf_n, self.psf_Rd, self.psf_q, self.psf_PA, self.psf_shape, sub=self.psf_upsample,
-                )  # fmt: skip
                 I0_sq = np.exp(2.0 * np.asarray(x0, dtype=np.float64)[scene_idx]).reshape(pix.I.shape)
                 scene_curvature = jac.curvature(I0_sq, scale0).ravel()
                 jj = jac.jj_diag(I0_sq, scale0)
@@ -1304,6 +1362,13 @@ class Novamac:
             "inv_mass0": inv_mass0.astype(np.float32),  # the refresh overwrites this and jj_diag (the setup values stay under *_setup)
             "inv_mass0_setup": inv_mass0.astype(np.float32),
             "jj_diag_setup": jj_np.astype(np.float32),
+            "tweedie_variance": self.tweedie_variance if tweedie else "none",
+            **(
+                {"tweedie_variance_sigma": variance_cal["sigma"], "tweedie_variance_value": variance_table[1],
+                 **{f"tweedie_variance_{k}": variance_cal[k] for k in ("pixel", "data", "data_median") if variance_cal[k] is not None}}
+                if variance_cal is not None
+                else {}
+            ),
             "mass_refresh_step": [],  # the chunk-start steps at which the mass / Jacobian refresh ran
             **({"pflow_reference": pflow_reference.astype(np.float32)} if pflow_reference is not None else {}),
             "gauss_newton_curvature": gn_curv.astype(np.float32),

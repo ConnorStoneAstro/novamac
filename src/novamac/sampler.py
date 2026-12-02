@@ -238,6 +238,74 @@ def calibrate_prior_offset(model, scene_log, rng_key, n_sigmas=64):
     return sigmas, values
 
 
+# Residual variance of the denoised scene
+#####################################################################
+def calibrate_tweedie_variance(model, images, x0, scene_idx, sigmas, rng_key, jac=None, scale=1.0, valid=None, n_samples=16, n_steps=128):
+    """
+    Measure v(sigma), the residual log-variance of the Tweedie-denoised scene
+    that the likelihood's broadening assumes (hmc.make_broadening_fn), on the
+    prior's own samples: draw `n_samples` scenes x_0 from the prior
+    (probability flow, `n_steps` Heun steps), noise each to x_0 + sigma z and
+    denoise, D = x_t + sigma^2 score(x_t, sigma). Two answers, per sigma:
+
+      "pixel"  mean over pixels and samples of (D - x_0)^2: the variance of a
+               single scene pixel about its denoised value. The trace of the
+               denoiser's Jacobian over the pixel count is this over sigma^2.
+      "data"   the v that makes the broadening right where it is used, in the
+               model images: with F(.) the rendered images (images(x) with the
+               scene replaced) and jj(D) = diag(J J^T) at the denoised scene
+               (jac.jj_diag), expm1(v) = mean over samples of
+               sum_p (F(D) - F(x_0))_p^2 / sum_p jj(D)_p, the sums over the
+               pixels `valid`. Needs `jac`.
+
+    The two differ because the denoiser's errors are correlated between
+    neighbouring scene pixels: it removes the pixel-scale noise but not the
+    part of it that looks like a smooth change of brightness, and a PSF
+    footprint adds the errors of the pixels under it coherently. The
+    broadening's jj assumes them independent, so the per-pixel variance
+    understates the scatter of a model pixel by about the number of scene
+    pixels the errors are correlated over.
+
+    Both are made non-decreasing in sigma (running maximum). Returns
+    {"sigma", "pixel", "data" (None without jac), "data_median"}.
+    """
+    prior = model.meta.host_prior
+    shift = float(np.log(getattr(model.meta, "prior_scene_factor", 1.0)))  # prior coordinate - scene coordinate
+    k_sample, k_noise = jax.random.split(rng_key)
+    x_clean = jnp.asarray(prior.sample(k_sample, n=n_samples, n_steps=n_steps), DTYPE)  # (n, 1, H, W), the prior's coordinate
+    noise = jax.random.normal(k_noise, x_clean.shape, DTYPE)
+    scene_dev = jnp.asarray(scene_idx)
+    x0 = jnp.asarray(x0, DTYPE)
+    shape = x_clean.shape[-2:]
+
+    def render(scene):  # the model images of the initial state with its scene replaced (prior coordinate in)
+        return np.asarray(images(x0.at[scene_dev].set((scene - shift).ravel())), dtype=np.float64)
+
+    valid = np.ones(0, dtype=bool) if valid is None else np.asarray(valid, dtype=bool).ravel()
+    clean_images = [render(x_clean[i, 0]) for i in range(n_samples)] if jac is not None else None
+    pixel, data, data_med = [], [], []
+    for sg in np.asarray(sigmas, dtype=np.float64):
+        x_t = x_clean + float(sg) * noise
+        den = x_t + float(sg) ** 2 * jnp.asarray(prior.score(x_t, float(sg)), DTYPE).reshape(x_t.shape)
+        pixel.append(float(jnp.mean((den - x_clean) ** 2)))
+        if jac is None:
+            continue
+        ratio = []
+        for i in range(n_samples):
+            diff = render(den[i, 0]) - clean_images[i]
+            jj = jac.jj_diag(np.exp(2.0 * (np.asarray(den[i, 0], dtype=np.float64) - shift)).reshape(shape), scale)
+            ratio.append(np.sum(diff[valid] ** 2) / np.sum(jj[valid]))
+        data.append(float(np.log1p(np.mean(ratio))))
+        data_med.append(float(np.log1p(np.median(ratio))))
+    mono = lambda v: np.maximum.accumulate(np.asarray(v, dtype=np.float64))  # noqa: E731
+    return {
+        "sigma": np.asarray(sigmas, dtype=np.float64),
+        "pixel": mono(pixel),
+        "data": mono(data) if jac is not None else None,
+        "data_median": np.asarray(data_med) if jac is not None else None,
+    }
+
+
 # Data layout
 #####################################################################
 def flat_data_weight(model):
