@@ -23,7 +23,7 @@ def test_analytic_diagonals_match_autodiff(prior_dir, synthetic, tmp_path):
         x0, g1 = model.get_values()
     x0, g1 = jnp.asarray(x0, DTYPE), jnp.asarray(g1, DTYPE)
     _, _, images = make_log_parts(model, g1)
-    scene_idx = block_indices(model, [pix.I])
+    scene_idx = block_indices(model, [pix.I.logI])
     jac = SceneJacobian(
         nm.crpix, nm.crtan, nm.CD, nm.ps_center[0], nm.scene_pixel_scale, pix.I.shape, nm.data.shape[1:], nm.weight, nm.mask,
         nm.psf_n, nm.psf_Rd, nm.psf_q, nm.psf_PA, nm.psf_shape, sub=nm.psf_upsample,

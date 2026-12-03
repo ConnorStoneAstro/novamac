@@ -481,7 +481,7 @@ def plot_tweedie(nm, trace=None, max_panels=16):
         score_fn = jax.jit(jax.grad(log_prior))
         sigma_fn = make_sigma_fn(sampler_sde(model))
         pix = model.models.pixelated_batch_model.model
-        scene_idx = jnp.asarray(block_indices(model, [pix.I]))
+        scene_idx = jnp.asarray(block_indices(model, [pix.I.logI]))
         images = np.full((n_chains, int(max(pick)) + 1) + tuple(pix.I.shape), np.nan)
         with h5py.File(nm.files.chains, "r") as h5:
             for c in range(n_chains):

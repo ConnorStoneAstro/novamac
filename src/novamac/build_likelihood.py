@@ -76,7 +76,9 @@ def build_likelihood(
       data flux units per arcsec^2 (i.e. scale * I, the brightness the model renders)
     - scene_scale0: Initial value of the free scene scale factor. The model renders
       scale * I, and I is initialised to pix_init / scene_scale0 so the initial model
-      is independent of this choice; the scale lets the prior (which acts on I) sit in
+      is independent of this choice. The scene is stored and sampled as its natural log
+      (the parameter `logI` under the pixelated model's `I`, which is a pointer exp(logI)),
+      so pix_init must be positive; the scale lets the prior (which acts on I) sit in
       its own units while the data are in theirs. Sampled with a log prior (see build_prior).
     - zp: The photometric zeropoint for each image, default is 22.5 (N,)
     - name: The name of the model (str)
@@ -200,7 +202,7 @@ def build_likelihood(
         name="pixelated",
         model_type="pixelated model",
         center=ps_center0[0],
-        I=pix_init / scene_scale0,
+        I=lambda p: jnp.exp(p.logI.value),
         pixelscale=pix_scale,
         PA=0.0,
         target=batch_target.images[0],
@@ -218,7 +220,13 @@ def build_likelihood(
     )
     pixelated_model.scale.to_dynamic(scene_scale0)  # free overall scale of the scene
     pixelated_model.scale.valid = (0.0, None)
-    pixelated_model.I.valid = (0.0, None)
+    # The scene is STORED and sampled as its natural log (logI); the intensity the renderer reads is a pointer to
+    # it. The host prior is defined on ln I and reads logI directly (build_prior), so nothing takes the log of an
+    # exponential: in float32 the second derivatives of that round trip (1 / I^2) overflow for |ln I| > 44.
+    pixelated_model.I.logI = ap.Param(
+        "logI", np.log(np.asarray(pix_init, dtype=np.float64) / scene_scale0), dynamic=True,
+        description="natural log of the scene's surface brightness I (the model renders scale x I)",
+    )
     pixelated_model.pixelscale.to_static()  # fix pixelated model pixelscale
     pixelated_model.PA.to_static()  # fix pixelated model PA
     pixelated_model.center.to_static()  # fix pixelated model center

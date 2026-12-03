@@ -108,16 +108,42 @@ def load_chain_state(model, h5file, index: int, chain: int):
     caskade loads the state with the chains as the batch axis of every
     sampled parameter; the chain's values are then selected so the model is
     an ordinary single-state model again."""
+    # A chain file written before the scene was stored as ln I (build_likelihood: I is now a pointer to logI) holds
+    # I as the sampled parameter and no logI. caskade needs the file's graph, so the model takes that shape for the
+    # load and gets its pointer back afterwards.
+    scene = model.models.pixelated_batch_model.model.I
+    old_layout = not _has_dataset(h5file, "pixelated_batch_model/model/I/logI/value")
+    if old_layout:
+        log_scene = scene.logI
+        scene.unlink("logI")
+        scene.to_dynamic(np.exp(np.asarray(log_scene.npvalue)))
     # caskade restores the valid range one bound at a time, which raises a
     # spurious "outside the valid range" warning for cyclic params like PA
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", InvalidValueWarning)
-        model.load_state(h5file, index=index)
-    n_chains = chain_axis_length(h5file)
-    for p in model.dynamic_params:
-        v = p.value
-        if v is not None and v.ndim >= 1 and v.shape[0] == n_chains and not (p.group == 1):
-            p.value = v[chain]
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", InvalidValueWarning)
+            model.load_state(h5file, index=index)
+        n_chains = chain_axis_length(h5file)
+        for p in model.dynamic_params:
+            v = p.value
+            if v is not None and v.ndim >= 1 and v.shape[0] == n_chains and not (p.group == 1):
+                p.value = v[chain]
+    finally:
+        if old_layout:
+            import jax.numpy as jnp
+
+            loaded = np.asarray(scene.npvalue)
+            scene.valid = None
+            scene.value = lambda p: jnp.exp(p.logI.value)
+            scene.logI = log_scene
+            log_scene.value = np.log(loaded)
+
+
+def _has_dataset(h5, suffix) -> bool:
+    """Whether the open file holds a dataset whose path ends with `suffix`."""
+    found = []
+    h5.visititems(lambda name, obj: found.append(name) or True if name.endswith(suffix) and isinstance(obj, h5py.Dataset) else None)
+    return bool(found)
 
 
 def chain_axis_length(h5) -> int:

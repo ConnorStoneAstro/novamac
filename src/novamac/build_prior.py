@@ -203,7 +203,7 @@ def build_prior(
         lp = _nuisance_log_prior(self)
         # Prior on pixel fluxes (in the prior's own units: the scene scale absorbs the rest)
         # the prior sees the scene prior_scene_factor times brighter than the likelihood does
-        log_pix = jnp.log(self.models.pixelated_batch_model.model.I.value) + log_prior_scene_factor
+        log_pix = self.models.pixelated_batch_model.model.I.logI.value + log_prior_scene_factor  # the stored log scene, no log(exp())
         sigma = prior_sde.sigma(t)  # the sampler's schedule (sigma_min raised by prior_t_min)
         offset_fn = getattr(self.meta, "prior_energy_offset", None)
         pixel_offset = offset_fn(sigma) if offset_fn is not None else 0.0

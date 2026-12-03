@@ -858,15 +858,15 @@ class Novamac:
         if self.init_flux_method != "model":
             raise ValueError(f"init_flux_method must be 'difference' or 'model', got {self.init_flux_method!r}")
         pix = model.models.pixelated_batch_model.model
-        prepared = np.array(pix.I.npvalue)
+        prepared = np.array(pix.I.logI.npvalue)  # the scene is stored as ln I (build_likelihood)
         raw = np.asarray(self.init_info["raw"], dtype=float) / self.scene_scale0
-        pix.I.value = np.where(raw > 0, raw, 1e-6 * max(float(raw.max()), 1e-30))
+        pix.I.logI.value = np.log(np.where(raw > 0, raw, 1e-6 * max(float(raw.max()), 1e-30)))
         for p in range(self.n_sources):
             model.models[f"ps_batch_model_{p}"].model.flux.allflux.value = np.full(
                 self.n_images, 1e-6
             )
         rendered = np.asarray(model().flatten("data")).reshape(self.data.shape)
-        pix.I.value = prepared
+        pix.I.logI.value = prepared
         residual = self.data - rendered
         fluxes = np.ones((self.n_sources, self.n_images))
         for p in range(self.n_sources):
@@ -1026,16 +1026,16 @@ class Novamac:
         )
 
         pix = model.models.pixelated_batch_model.model
-        scene_idx = block_indices(model, [pix.I])
+        scene_idx = block_indices(model, [pix.I.logI])
         scene_dev_idx = jnp.asarray(scene_idx)
         nuisance_idx = np.setdiff1d(np.arange(dim), scene_idx)
         log_lik_nuisance = (
             None if self.nuisance_full_gradient or log_prior_nuisance is None
-            else make_nuisance_log_lik(model, group1, pix.I)
+            else make_nuisance_log_lik(model, group1, pix.I.logI)
         )
         log_lik_scene = (
             None if self.scene_full_gradient or log_prior_nuisance is None or no_likelihood
-            else make_scene_log_lik(model, group1, pix.I)
+            else make_scene_log_lik(model, group1, pix.I.logI)
         )
         prior_offset_table = None
         if self.prior_energy_offset:

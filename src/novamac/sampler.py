@@ -388,7 +388,7 @@ def prior_precision(model, weight, mask):
     # (prior precision, reference variance) per Param; callables take the element index
     scale_w, sky_w = widths.get("scene_scale"), widths.get("sky")
     rules = {
-        id(pix.I): (1.0 / sigma_min**2, sigma_min**2),  # the prior at sigma_min is at most this curved
+        id(pix.I.logI): (1.0 / sigma_min**2, sigma_min**2),  # the prior at sigma_min is at most this curved
         id(pix.scale): (0.0 if scale_w is None else 1.0 / scale_w**2, 1.0 if scale_w is None else scale_w**2),
         id(psf.n): (1.0 / widths["psf_n"] ** 2, widths["psf_n"] ** 2),
         id(psf.Rd.fwhm): (1.0 / widths["psf_fwhm"] ** 2, widths["psf_fwhm"] ** 2),  # log-transformed: relative width

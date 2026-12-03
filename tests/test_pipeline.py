@@ -8,6 +8,8 @@ couple of minutes on a CPU (jit compiles dominate); the prior-only and
 frozen test modes are marked slow.
 """
 
+import shutil
+
 import caskade as ck
 import h5py
 import jax.numpy as jnp
@@ -62,6 +64,25 @@ def _check_chain_files(nm, trace):
         load_chain_state(model, h5, -1, 1)
         np.testing.assert_allclose(np.asarray(model.models.pixelated_batch_model.model.I.value), scenes[-1, 1], rtol=1e-6)
         np.testing.assert_allclose(np.asarray(model.models.ps_batch_model_0.model.flux.value), flux[-1, 1], rtol=1e-6)
+        # the scene is stored as ln I, with I a pointer to it; the file holds both
+        scene = model.models.pixelated_batch_model.model.I
+        assert scene.pointer and scene.logI.dynamic
+        np.testing.assert_allclose(read_param_history(h5, "pixelated_batch_model/model/I/logI/value"), np.log(scenes), rtol=1e-5, atol=1e-5)
+    # a chain file written before the scene was stored as ln I (I the sampled parameter, no logI) still loads
+    old = nm.files.chains.with_name("chains_old_layout.h5")
+    shutil.copy(nm.files.chains, old)
+    with h5py.File(old, "a") as h5:
+        found = []
+        h5.visit(lambda name: found.append(name) if name.endswith("pixelated_batch_model/model/I") else None)
+        group = h5[found[0]]
+        del group["logI"]
+        group["value"].attrs["node_type"] = "dynamic"
+    with h5py.File(old, "r") as h5:
+        load_chain_state(model, h5, -1, 1)
+        scene = model.models.pixelated_batch_model.model.I
+        assert scene.pointer and scene.logI.dynamic
+        np.testing.assert_allclose(np.asarray(scene.value), scenes[-1, 1], rtol=1e-5)
+        np.testing.assert_allclose(np.asarray(scene.logI.value), np.log(scenes[-1, 1]), rtol=1e-5, atol=1e-5)
     with ck.ValidContext(model):
         x1, _ = model.get_values()
         model.set_values((jnp.asarray(x1, DTYPE), jnp.asarray(group1, DTYPE)))  # a flat single-state set_values still works
@@ -322,17 +343,17 @@ def test_nuisance_log_lik_matches_the_masked_full_gradient(tmp_path, prior_dir, 
     x = jnp.asarray(x0, DTYPE)
     group1 = jnp.asarray(group1, DTYPE)
     pix = model.models.pixelated_batch_model.model
-    scene_idx = block_indices(model, [pix.I])
+    scene_idx = block_indices(model, [pix.I.logI])
     nuis_idx = np.setdiff1d(np.arange(x.shape[0]), scene_idx)
     log_lik, _, _ = make_log_parts(model, group1)
-    log_lik_nuis = make_nuisance_log_lik(model, group1, pix.I)
+    log_lik_nuis = make_nuisance_log_lik(model, group1, pix.I.logI)
     ev = jnp.zeros(())
     v_full, g_full = jax.value_and_grad(log_lik)(x, ev)
     vg = jax.jit(jax.value_and_grad(lambda y_n, scene: log_lik_nuis(y_n, scene, ev)))
     v_n, g_n = vg(x[nuis_idx], x[scene_idx])
     assert float(v_n) == pytest.approx(float(v_full), rel=1e-6)
     np.testing.assert_allclose(np.asarray(g_n), np.asarray(g_full)[nuis_idx], rtol=1e-5, atol=1e-6 * float(jnp.abs(g_full).max()))
-    assert pix.I.group == 0 and model.dynamic_param_groups == (0, 1)
+    assert pix.I.logI.group == 0 and model.dynamic_param_groups == (0, 1)
     assert float(log_lik(x + 0.01, ev)) == pytest.approx(float(jax.value_and_grad(log_lik)(x + 0.01, ev)[0]))
 
 
@@ -352,17 +373,17 @@ def test_scene_log_lik_matches_the_masked_full_gradient(tmp_path, prior_dir, syn
     x = jnp.asarray(x0, DTYPE) + 0.05
     group1 = jnp.asarray(group1, DTYPE)
     pix = model.models.pixelated_batch_model.model
-    scene_idx = block_indices(model, [pix.I])
+    scene_idx = block_indices(model, [pix.I.logI])
     nuis_idx = np.setdiff1d(np.arange(x.shape[0]), scene_idx)
     log_lik, _, _ = make_log_parts(model, group1)
-    log_lik_scene = make_scene_log_lik(model, group1, pix.I)
+    log_lik_scene = make_scene_log_lik(model, group1, pix.I.logI)
     ev = jnp.zeros(())
     v_full, g_full = jax.value_and_grad(log_lik)(x, ev)
     vg = jax.jit(jax.value_and_grad(lambda s, y_n: log_lik_scene(s, y_n, ev)))
     v_s, g_s = vg(x[scene_idx], x[nuis_idx])
     assert float(v_s) == pytest.approx(float(v_full), rel=1e-6)
     np.testing.assert_allclose(np.asarray(g_s), np.asarray(g_full)[scene_idx], rtol=1e-5, atol=1e-6 * float(jnp.abs(g_full).max()))
-    assert pix.I.group == 0 and model.dynamic_param_groups == (0, 1)
+    assert pix.I.logI.group == 0 and model.dynamic_param_groups == (0, 1)
     assert all(p.group in (0, 1) for p in model.dynamic_params)
     assert float(log_lik(x + 0.01, ev)) == pytest.approx(float(jax.value_and_grad(log_lik)(x + 0.01, ev)[0]))
 
