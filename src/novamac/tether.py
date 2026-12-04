@@ -77,6 +77,41 @@ collapses (0.001 against the plain tie's 0.1-0.2; mock 000, 2026-12-03).
 The annealed sampler is this model with x integrated out by linearising the
 likelihood about D(z). No softening is needed (set tether_soften = 0).
 
+The joint move (tether_move = "joint")
+-------------------------------------
+Two alternating steps, each holding the other variable fixed, cannot cross a
+barrier that needs x and z to move together: the tie pins each to the other.
+With tether_move = "joint" the likelihood and prior steps are ONE HMC
+transition of q = (x, z) on pi_rho, with the same evaluations per leapfrog
+step as the two steps had between them (the likelihood at x, the prior and
+its Hessian-vector product at z): x and z then cross together. In the toy
+(pnp_toy, 2026-12-03) this, with the mean shift below, took the tether's
+mode-weight error from 0.2-0.9 to the annealed sampler's 0.05-0.1.
+
+The mean shift (tether_mean_shift)
+----------------------------------
+x is ln I and the data see I = exp(x). A scene drawn from N(D(z), r^2) has
+mean FLUX exp(D + r^2 / 2) per pixel; a real scene given z has
+exp(D + v / 2), v the true per-pixel variance of ln I given z. The tie is
+wider than the truth (r^2 > v: the measured Tweedie residual per pixel is
+3 to 20 times below the formula's r^2), so x is brighter than a scene of z
+should be by exp((r^2 - v) / 2), and the likelihood, which fixes the flux of
+x, pushes D(z) FAINT by that. tether_mean_shift centres the tie on
+D(z) - shift so the two mean fluxes agree: "excess" uses shift =
+(r^2 - v) / 2 with v measured on the prior's own samples
+(sampler.calibrate_tweedie_variance, "pixel"); it vanishes where the tie is
+as wide as the truth (rho >> s) and where the tie is tight (rho -> 0).
+"full" uses r^2 / 2 (v = 0). "none" (default) leaves the tie on D(z).
+
+The trim (tether_trim_sigma)
+---------------------------
+At the end of every level a chain whose log likelihood lies far below the
+others' is replaced by a copy of a healthy chain (trim_outliers). A guard
+against a chain that has left the population, not a reweighting: weights
+computed from each chain's own density double count the posterior (tried in
+the toy: tempered resampling and copy proposals thin and sharpen the
+population), so nothing is done to chains inside the population's scatter.
+
 Mass matrices (diagonal): the likelihood step uses 1 / (softened Gauss-Newton
 curvature + 1 / rho^2) per scene pixel, the curvature the analytic one the
 annealed sampler uses (softened as c / (1 + soften rho^2 c), exact for a
@@ -125,6 +160,7 @@ from .inference import Novamac
 from .jacobian import SceneJacobian
 from .sampler import (
     calibrate_prior_offset,
+    calibrate_tweedie_variance,
     flat_data_weight,
     linear_coordinates,
     parameter_blocks,
@@ -187,12 +223,12 @@ TETHER_TRACE = ("logdensity", "loglik", "logprior", "logtie", "accept_prob", "lo
 
 def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, chunk_steps, n_leap=8, n_leap_z=8, soften=1.0, tie=1.0,
                        nuisance_log_lik=None, nuisance_log_prior=None, n_leap_nuis=8, wall_idx=None, wall_center=None, wall_half=None,
-                       joint_log_lik=None, guide="plain", prior_scale=None, jacobian="exact"):  # fmt: skip
+                       joint_log_lik=None, guide="plain", prior_scale=None, jacobian="exact", move="alternate"):  # fmt: skip
     """
     Build the jitted, chain-vmapped function that advances every chain by
     `chunk_steps` tether cycles at one level (see the module docstring):
 
-        run(keys, x, z, step_x, step_z, step_nuis, inv_mass_x, inv_mass_z, inv_mass, t, jj, t_release)
+        run(keys, x, z, step_x, step_z, step_nuis, inv_mass_x, inv_mass_z, inv_mass, t, jj, t_release, shift)
             -> (x, z, trace)
 
     keys, x (chains, dim), z (chains, n_scene) and the three step sizes carry
@@ -202,6 +238,12 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
     diffusion time (rho = sigma(t)), jj is diag(J J^T) over the flattened
     data and t_release (dim,) the release time of every coordinate (the
     non-scene step moves the non-scene coordinates with t <= t_release).
+    shift (a scalar) is the mean shift: x is tied to centre(z) - shift.
+
+    move="joint": the likelihood and prior steps are one HMC transition of
+    (scene x, z) with the step size step_x (step_z is not used), the inverse
+    mass inv_mass_x on x and inv_mass_z on z; accept_prob / log_alpha and
+    their *_z copies then hold the same numbers. Not with joint_log_lik.
 
     log_prior(x, t) is the model's log prior of the full parameter vector
     (the host prior of its scene entries at sigma(t) plus the non-scene
@@ -242,6 +284,11 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
     if jacobian not in ("exact", "scalar"):
         raise ValueError(f"jacobian must be 'exact' or 'scalar', got {jacobian!r}")
     exact = guided and jacobian == "exact"
+    if move not in ("alternate", "joint"):
+        raise ValueError(f"move must be 'alternate' or 'joint', got {move!r}")
+    joint_move = move == "joint"
+    if joint_move and joint:
+        raise ValueError("the joint (x, z) move cannot be combined with joint_log_lik (the scene + non-scene likelihood step)")
     if guided and not (prior_scale is not None and float(prior_scale) > 0):
         raise ValueError("the denoised guide needs prior_scale > 0 (the prior's data_std)")
     if joint and nuisance_log_prior is None:
@@ -256,11 +303,11 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
         inside, flip_w = fold_into_box(y[wall_idx] - wall_center, wall_half, jnp.ones_like(wall_half))
         return y.at[wall_idx].set(inside + wall_center), jnp.zeros(y.shape, bool).at[wall_idx].set(flip_w)
 
-    def single_chain(key, x, z, step_x, step_z, step_n, inv_mass_x, inv_mass_z, inv_mass, t, jj, t_release):
+    def single_chain(key, x, z, step_x, step_z, step_n, inv_mass_x, inv_mass_z, inv_mass, t, jj, t_release, shift):
         rho = sigma_fn(t)
         f2 = (tie * rho) ** 2  # the tie's force on z is (centre - x) / f2 in both forms (the scalar Jacobian w2 / f2 times 1 / w2)
         w2 = f2 * prior_scale**2 / (rho**2 + prior_scale**2) if guided else f2
-        centre = (lambda zz, g: zz + rho**2 * g) if guided else (lambda zz, g: zz)  # what x is tied to: D(z) or z
+        centre = (lambda zz, g: zz + rho**2 * g - shift) if guided else (lambda zz, g: zz - shift)  # what x is tied to: D(z) or z, less the mean shift
         extra_var = jnp.where(t > 0, soften * rho**2, 0.0) * jj
         x_ref = x  # the non-scene entries the prior step's evaluations carry (a constant in z)
         prior_vg = jax.value_and_grad(lambda zz: log_prior(x_ref.at[sidx].set(zz), t))
@@ -274,7 +321,31 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
             key_x, key_z, key_n = jax.random.split(key, 3)
             cen = centre(z, gz)
 
-            if joint:
+            if joint_move:
+                # one transition of q = (scene x, z) on L(x) N(x; centre(z), w2) p_rho(z)
+                x_nuis = x[nidx]
+                n_s = sidx.shape[0]
+
+                def vg_q(q):
+                    xs_, zz = q[:n_s], q[n_s:]
+                    ll, g_ll = jax.value_and_grad(lambda s_: lik_scene(s_, x_nuis, extra_var))(xs_)
+                    if exact:
+                        g, hvp, lp = jax.linearize(prior_gv, zz, has_aux=True)
+                        d = centre(zz, g) - xs_
+                        g_z = g - (d + rho**2 * hvp(d)) / w2
+                    else:
+                        lp, g = prior_vg(zz)
+                        d = centre(zz, g) - xs_
+                        g_z = g - d / f2
+                    return (ll + lp - 0.5 * jnp.sum(d * d) / w2, (ll, lp, g)), jnp.concatenate([g_ll + d / w2, g_z])
+
+                q, (_, (ll, lpz, gz)), _, acc_x, la_x = hmc_transition(
+                    key_x, jnp.concatenate([x[sidx], z]), step_x, jnp.concatenate([inv_mass_x, jnp.full((n_s,), inv_mass_z, x.dtype)]), 1.0, n_leap, vg_q
+                )  # fmt: skip
+                xs, z = q[:n_s], q[n_s:]
+                x = x.at[sidx].set(xs)
+                acc_z, la_z = acc_x, la_x
+            elif joint:
                 # likelihood step on everything released: x against L(x, n) N(x; z, w2) p(n)
                 def vg_j(y):
                     def logp(y):
@@ -303,6 +374,7 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
                 x = x.at[sidx].set(xs)
 
             # prior step: z against p_rho(z) N(x; centre(z), w2), starting from the cached prior value and score at z
+            # (done already by the joint move)
             def vg_z(zz):
                 if exact:  # the tie's gradient through D(z) = z + rho^2 score(z): -(1 + rho^2 H) d / w2
                     g, hvp, lp = jax.linearize(prior_gv, zz, has_aux=True)
@@ -312,9 +384,10 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
                 d = centre(zz, g) - xs
                 return (lp - 0.5 * jnp.sum(d * d) / w2, (lp, g)), g - d / f2
 
-            d0 = cen - xs
-            start = None if exact else ((lpz - 0.5 * jnp.sum(d0 * d0) / w2, (lpz, gz)), gz - d0 / f2)
-            z, (_, (lpz, gz)), _, acc_z, la_z = hmc_transition(key_z, z, step_z, inv_mass_z, 1.0, n_leap_z, vg_z, start=start)
+            if not joint_move:
+                d0 = cen - xs
+                start = None if exact else ((lpz - 0.5 * jnp.sum(d0 * d0) / w2, (lpz, gz)), gz - d0 / f2)
+                z, (_, (lpz, gz)), _, acc_z, la_z = hmc_transition(key_z, z, step_z, inv_mass_z, 1.0, n_leap_z, vg_z, start=start)
             d = centre(z, gz) - xs
             logtie = -0.5 * jnp.sum(d * d) / w2
 
@@ -341,7 +414,7 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
         (x, z, _, _), out = jax.lax.scan(step, (x, z, lpz0, gz0), jax.random.split(key, chunk_steps))
         return x, z, dict(zip(TETHER_TRACE, out))
 
-    return jax.jit(jax.vmap(single_chain, in_axes=(0, 0, 0, 0, 0, 0, None, None, None, None, None, None)))
+    return jax.jit(jax.vmap(single_chain, in_axes=(0, 0, 0, 0, 0, 0, None, None, None, None, None, None, None)))
 
 
 def make_lower_fn(log_prior, sigma_fn, scene_idx, n_steps=2, noise=1.0, max_abs_scene=jnp.inf):
@@ -391,6 +464,40 @@ def tether_scene_inverse_mass(curvature, rho, soften, tie=1.0, width=None):
     return 1.0 / (c / (1.0 + soften * rho**2 * c) + 1.0 / width**2)
 
 
+def trim_outliers(values, n_sigma, rng):
+    """
+    The chains to trim: those whose value (the chain's log likelihood) lies
+    more than `n_sigma` robust standard deviations BELOW the median over
+    chains, the robust standard deviation being 1.4826 x the median absolute
+    deviation (a Gaussian's). Returns (outliers, sources, median, sigma):
+    for each outlier a healthy chain drawn at random to copy. Nothing is
+    flagged with fewer than 4 chains, with no spread, or without a healthy
+    chain; chains above the median are never touched.
+
+    Why it is safe: the log likelihood of a posterior draw is a sum over
+    many data and so close to Gaussian across healthy chains; at 4 sigma a
+    healthy chain is removed about 3 times in 100,000. It is not an
+    importance weight and corrects nothing among healthy chains; it removes
+    a chain that has left the population. A real minority mode whose
+    typical log likelihood is more than n_sigma below the majority's would
+    be removed too.
+    """
+    v = np.asarray(values, dtype=np.float64)
+    none = np.zeros(0, dtype=int)
+    finite = v[np.isfinite(v)]
+    if len(finite) < 4:
+        return none, none, np.nan, np.nan
+    med = float(np.median(finite))
+    sigma = 1.4826 * float(np.median(np.abs(finite - med)))
+    if sigma <= 0:
+        return none, none, med, sigma
+    bad = np.flatnonzero(~(v >= med - n_sigma * sigma))  # a non-finite value is an outlier
+    good = np.setdiff1d(np.arange(len(v)), bad)
+    if len(bad) == 0 or len(good) == 0:
+        return none, none, med, sigma
+    return bad, rng.choice(good, len(bad)), med, sigma
+
+
 def tether_tie_width(rho, tie=1.0, guide="plain", prior_scale=None):
     """Width of the tie in log I: tie * rho, or with the denoised guide
     tie * rho s / sqrt(rho^2 + s^2) (s = prior_scale)."""
@@ -427,6 +534,22 @@ class NovamacTether(Novamac):
     # leapfrog step, about 3 score evaluations in place of 1) or "scalar" (r^2 / rho^2; the step size collapses with it
     # at full scale, see the module docstring)
     tether_jacobian = "exact"
+    # "alternate": a likelihood step on x then a prior step on z; "joint": one HMC transition of (x, z) (see the
+    # module docstring), tether_likelihood_steps leapfrog steps, the same evaluations per cycle
+    tether_move = "alternate"
+    # centre the tie on D(z) - shift so that the mean flux of a scene drawn from it is that of a real scene given z:
+    # "none", "excess" (shift = (r^2 - v) / 2, v the per-pixel Tweedie residual measured on tether_shift_samples
+    # prior samples at tether_shift_sigmas noise levels) or "full" (r^2 / 2). Guided tie only.
+    tether_mean_shift = "none"
+    # trim at the end of every level (never in the hold): a chain whose log likelihood, averaged over the level's last
+    # chunk, is more than this many robust standard deviations below the median over chains is replaced by a copy of a
+    # randomly chosen healthy chain (trim_outliers; logged as a restart). None: no trimming. 8 with 16 chains: replayed on
+    # finished runs (2026-12-04) a chain frozen by a since-fixed bug sat 14 to 49 sigma low from the second level on,
+    # while healthy chains reached -6.8 sigma twice in 480 chain-levels (the width from 16 chains is itself noisy), so
+    # 4 trims healthy chains now and then and 8 does not. Chains that go wrong in the hold are out of its reach.
+    tether_trim_sigma = 8.0
+    tether_shift_samples = 16
+    tether_shift_sigmas = 12
     tether_soften = 1.0  # extra likelihood variance = this x rho^2 x diag(J J^T); 0 for none
     tether_prior_steps = 8  # leapfrog steps of the prior step
     # leapfrog steps of the likelihood and non-scene steps of a cycle (None: num_integration_steps and
@@ -470,9 +593,15 @@ class NovamacTether(Novamac):
         n_leap_x = int(self.tether_likelihood_steps or self.num_integration_steps)
         n_leap_n = int(self.tether_nuisance_steps or self.nuisance_integration_steps)
         joint = bool(self.tether_joint)
+        move, shift_mode = str(self.tether_move), str(self.tether_mean_shift)
+        if shift_mode not in ("none", "excess", "full"):
+            raise ValueError(f"tether_mean_shift must be 'none', 'excess' or 'full', got {shift_mode!r}")
+        if shift_mode != "none" and str(self.tether_guide) != "denoised":
+            raise ValueError("tether_mean_shift needs the denoised guide (tether_guide='denoised')")
         C = self.num_chains
         timings = {}
         rng = jax.random.key(self.seed if seed is None else seed)
+        trim_rng = np.random.default_rng(int(self.seed if seed is None else seed) + 7919)
         files = self.files
         files.mkdir()
         if self.matmul_precision != _backend.MATMUL_PRECISION:
@@ -526,6 +655,7 @@ class NovamacTether(Novamac):
             + f", likelihood softened by {soften:g} rho^2 diag(JJ^T); "
             f"{n_leap_x} / {self.tether_prior_steps} / {n_leap_n} leapfrog steps (likelihood / prior / non-scene)"
             + ("; JOINT likelihood step (scene + released non-scene coordinates in one transition, no separate non-scene step)" if joint else "")
+            + ("; x and z moved TOGETHER in one HMC transition per cycle (tether_move='joint')" if move == "joint" else "")
         )
         if self.prior_t_min > 0:
             log(f"the prior is shown t_a = {self.prior_t_min:g} + {1 - self.prior_t_min:g} t (prior_t_min)")
@@ -543,6 +673,23 @@ class NovamacTether(Novamac):
             )  # fmt: skip
         for line in self.init_info["report"]:
             log(line)
+
+        # The mean shift of the tie at every level (see the module docstring)
+        shift = np.zeros(n_levels)
+        if shift_mode == "full":
+            shift = 0.5 * width**2
+        elif shift_mode == "excess":
+            rng, key_var = jax.random.split(rng)
+            sig_cal = np.geomspace(float(sde.sigma_min), max(float(rho[0]), 2.0 * float(sde.sigma_min)), int(self.tether_shift_sigmas))
+            with Timer("Tweedie residual variance calibration (includes compile)", timings):
+                cal = calibrate_tweedie_variance(model, images, x0, scene_idx, sig_cal, key_var, None, 1.0, None, int(self.tether_shift_samples))
+            v_pix = np.exp(np.interp(np.log(rho), np.log(cal["sigma"]), np.log(cal["pixel"])))  # the true per-pixel variance of ln I given z
+            shift = 0.5 * np.clip(width**2 - v_pix, 0.0, None)
+            log("mean shift of the tie = (tie width^2 - measured per-pixel Tweedie residual) / 2; rho: tie width^2 | measured | shift")
+            for k in range(n_levels):
+                log(f"  {rho[k]:8.4g}: {width[k] ** 2:9.4g} | {v_pix[k]:9.4g} | {shift[k]:.4g}")
+        if shift_mode != "none":
+            log(f"the tie is centred on D(z) - shift ('{shift_mode}'): shift {shift[0]:.3g} ... {shift[-1]:.3g} in ln I")
 
         # Blocks: free from the start, or released at the first level at or below their release time
         blocks = parameter_blocks(model, self.release_t, {})
@@ -594,7 +741,7 @@ class NovamacTether(Novamac):
         tether_run = make_tether_runner(
             log_prior, log_lik_scene, sigma_fn, scene_idx, nuisance_idx, n_tchunk, n_leap_x, self.tether_prior_steps,
             soften, tie, log_lik_nuisance, log_prior_nuisance, n_leap_n, joint_log_lik=log_lik if joint else None,
-            guide=guide, prior_scale=prior_scale, jacobian=str(self.tether_jacobian), **walls,
+            guide=guide, prior_scale=prior_scale, jacobian=str(self.tether_jacobian), move=move, **walls,
         )  # fmt: skip
         lower_fn = make_lower_fn(log_prior, sigma_fn, scene_idx, int(self.tether_lower_steps), float(self.tether_lower_noise), self.max_abs_log_scene)
         # the hold: the annealed sampler's kernel at t = 0 (plain likelihood, prior at sigma_min)
@@ -637,6 +784,8 @@ class NovamacTether(Novamac):
             "tether_rho": rho,
             "tether_tie_width": width,
             "tether_guide": guide,
+            "tether_move": move,
+            "tether_mean_shift": shift,
             "hold_steps": self.hold_steps,
             "chunk_steps": n_chunk,
             "t_start": t_start,
@@ -819,11 +968,12 @@ class NovamacTether(Novamac):
 
             rng, key = jax.random.split(rng)
             keys = jax.random.split(key, C)
+            level_now = int(np.searchsorted(level_starts, s0, side="right")) - 1 if in_tether else n_levels - 1
             with Timer("sampling", timings, quiet=True) as tm:
                 if in_tether:
                     positions, z, ctrace = tether_run(
                         keys, positions, z, as_dev(step_x), as_dev(step_z), as_dev(step_n), inv_mass_x,
-                        as_dev(inv_mass_z[int(np.searchsorted(level_starts, s0, side="right")) - 1]), inv_mass0_dev, as_dev(t_chunk), jj_dev, as_dev(t_release),
+                        as_dev(inv_mass_z[level_now]), inv_mass0_dev, as_dev(t_chunk), jj_dev, as_dev(t_release), as_dev(shift[level_now]),
                     )  # fmt: skip
                 else:
                     zeros = as_dev(np.zeros(n_chunk))
@@ -869,6 +1019,8 @@ class NovamacTether(Novamac):
                 warming = ci < rewarm_until
                 if in_tether:
                     step_x, step_z = adapt(step_x, acc_x, warming), adapt(step_z, acc_z, warming)
+                    if move == "joint":
+                        step_z = step_x  # one transition, one step size
                 else:
                     step_hold = adapt(step_hold, acc_x, warming)
                 if nuis_on:
@@ -882,6 +1034,25 @@ class NovamacTether(Novamac):
                     if nuis_on and all(r[3] is not None for r in recent):
                         step_n = settled_step_size([r[2] for r in recent], [r[3] for r in recent], step_n, self.target_acceptance, self.acceptance_tol)
                 log(f"step sizes frozen at step {s1}: {fmt(step_hold)}, non-scene {fmt(step_n)}; the states saved from here on are the posterior draws")
+
+            # trim at the end of a level: unhealthy chains become copies of healthy ones (they part ways in the next
+            # level's cycles, or in the hold's adaptation after the last level)
+            if in_tether and self.tether_trim_sigma is not None and (s1 in level_starts or s1 == tether_total):
+                stat = np.asarray(ctrace["loglik"]).mean(axis=1) if soften == 0 else ll_end  # plain log L, averaged over the chunk when it is not softened
+                bad, src, med, sig = trim_outliers(stat, float(self.tether_trim_sigma), trim_rng)
+                log(f"trim at the end of level {level_now + 1} (step {s1}): log L median {med:.1f}, robust sigma {sig:.2f}, lowest chain "
+                    f"{(np.min(stat) - med) / max(sig, 1e-30):+.1f} sigma; {len(bad)} chain(s) below -{float(self.tether_trim_sigma):g} sigma")  # fmt: skip
+                if len(bad):
+                    bad_dev, src_dev = jnp.asarray(bad), jnp.asarray(src)
+                    positions = positions.at[bad_dev].set(positions[src_dev])
+                    z = z.at[bad_dev].set(z[src_dev])
+                    jax.block_until_ready(positions)
+                    for arr in (step_x, step_z, step_n, step_hold):
+                        arr[bad] = arr[src]
+                    for b, s_ in zip(bad, src):
+                        trace["restart_step"].append(s1); trace["restart_chain"].append(int(b)); trace["restart_source"].append(int(s_))
+                        trace["restart_reason"].append(f"trim: log L {(stat[b] - med) / sig:+.1f} sigma")
+                        log(f"  chain {b} (log L {stat[b]:.1f}, {(stat[b] - med) / sig:+.1f} sigma) replaced by a copy of chain {s_} (log L {stat[s_]:.1f})")
 
             if s1 % self.save_every == 0 or s1 == total:
                 with Timer("save state", timings, quiet=True):
@@ -920,4 +1091,4 @@ class NovamacTether(Novamac):
         return trace
 
 
-__all__ = ["NovamacTether", "make_tether_runner", "make_lower_fn", "hmc_transition", "tether_levels", "tether_scene_inverse_mass", "tether_tie_width"]
+__all__ = ["NovamacTether", "make_tether_runner", "make_lower_fn", "hmc_transition", "tether_levels", "tether_scene_inverse_mass", "tether_tie_width", "trim_outliers"]

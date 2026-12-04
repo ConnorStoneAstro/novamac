@@ -14,6 +14,7 @@ from novamac.tether import (
     tether_levels,
     tether_scene_inverse_mass,
     tether_tie_width,
+    trim_outliers,
 )
 
 S, D = 4, 5  # scene coordinates, all coordinates (one non-scene)
@@ -60,14 +61,18 @@ def test_hmc_transition_samples_a_gaussian():
 
 
 @pytest.mark.parametrize("soften,tie,joint,guide", [(0.0, 1.0, False, "plain"), (1.0, 1.0, False, "plain"), (1.0, 0.5, False, "plain"), (1.0, 1.0, True, "plain"),
-                                                    (0.0, 1.0, False, "denoised"), (0.0, 1.0, False, "denoised-scalar"), (1.0, 0.7, True, "denoised")])  # fmt: skip
+                                                    (0.0, 1.0, False, "denoised"), (0.0, 1.0, False, "denoised-scalar"), (1.0, 0.7, True, "denoised"),
+                                                    (0.0, 1.0, False, "denoised-exact-joint"), (1.0, 0.5, False, "plain-exact-joint")])  # fmt: skip
 def test_tether_cycle_stationary_distribution(toy, soften, tie, joint, guide):
     """x is distributed as the softened likelihood times the prior noised by
     sqrt(rho^2 + (tie rho)^2), the non-scene coordinate under its own prior.
     With the denoised guide the prior's part is instead the denoised z plus
     the tie: variance ps^4 / (ps^2 + rho^2) + w^2 per scene coordinate, whatever
-    the scalar Jacobian of the force (the Metropolis test uses the density)."""
-    guide, _, jacobian = guide.partition("-")
+    the scalar Jacobian of the force (the Metropolis test uses the density).
+    The "-joint" cases move x and z in one transition and carry a mean shift
+    (x is tied to centre - shift), which moves the prior's part of the mean."""
+    guide, jacobian, move = (guide.split("-") + ["", ""])[:3]
+    shift = 0.3 if move else 0.0
     t = 0.45
     rho = sigma_fn(t)
     jj = np.sum(toy["A"][:, :S] ** 2, axis=1).astype(np.float32)
@@ -78,12 +83,13 @@ def test_tether_cycle_stationary_distribution(toy, soften, tie, joint, guide):
         scene_var = toy["ps"][:S] ** 4 / (toy["ps"][:S] ** 2 + rho**2) + float(tether_tie_width(rho, tie, guide, s)) ** 2
     prior_var = np.concatenate([scene_var, toy["ps"][S:] ** 2])
     cov = np.linalg.inv(toy["A"].T @ np.diag(1 / var) @ toy["A"] + np.diag(1 / prior_var))
-    mean = cov @ (toy["A"].T @ (toy["y"] / var) + toy["pm"] / prior_var)
+    prior_mean = toy["pm"] - np.concatenate([np.full(S, shift), np.zeros(D - S)])
+    mean = cov @ (toy["A"].T @ (toy["y"] / var) + prior_mean / prior_var)
 
     n, C = 32, 256
     run = make_tether_runner(toy["log_prior"], toy["lik_scene"], sigma_fn, np.arange(S), np.array([S]), n, 4, 4, soften, tie,
                              toy["nuisance_log_lik"], toy["nuisance_log_prior"], 4, joint_log_lik=toy["log_lik"] if joint else None,
-                             guide=guide, prior_scale=s, jacobian=jacobian or "exact")  # fmt: skip
+                             guide=guide, prior_scale=s, jacobian=jacobian or "exact", move="joint" if move else "alternate")  # fmt: skip
     key = jax.random.key(7)
     x = jnp.tile(jnp.asarray(toy["pm"]), (C, 1))
     z = x[:, :S] + rho * jax.random.normal(key, (C, S))
@@ -94,7 +100,7 @@ def test_tether_cycle_stationary_distribution(toy, soften, tie, joint, guide):
     for i in range(24):
         key, k = jax.random.split(key)
         x, z, tr = run(jax.random.split(k, C), x, z, eps, eps, eps, inv_mass_x, 0.5 * (tie * rho) ** 2, inv_mass, t, jnp.asarray(jj),
-                       jnp.full(D, jnp.inf))  # fmt: skip
+                       jnp.full(D, jnp.inf), shift)  # fmt: skip
         if i >= 8:
             xs.append(np.asarray(x))
         acc.append([float(np.mean(tr[k_])) for k_ in ("accept_prob", "accept_prob_z") + (() if joint else ("accept_prob_nuis",))])
@@ -165,6 +171,32 @@ def test_prior_second_derivatives_survive_an_extreme_pixel(prior_dir, synthetic,
         assert np.all(np.isfinite(g)) and np.all(np.isfinite(hv)), far
 
 
+def test_trim_outliers():
+    rng = np.random.default_rng(0)
+    v = rng.normal(-1000.0, 5.0, 16)
+    assert len(trim_outliers(v, 4.0, rng)[0]) == 0  # a healthy population is left alone
+    v[[3, 11]] = [-1400.0, np.nan]  # a stuck chain and a broken one
+    bad, src, med, sig = trim_outliers(v, 4.0, rng)
+    assert sorted(bad) == [3, 11] and not set(src) & {3, 11} and 2.0 < sig < 10.0 and abs(med + 1000) < 5
+    v[3], v[11] = -1000.0 + 3.0 * sig, -1000.0  # a chain far ABOVE the median is never trimmed
+    assert len(trim_outliers(v, 4.0, rng)[0]) == 0
+    assert len(trim_outliers(v[:3], 0.1, rng)[0]) == 0 and len(trim_outliers(np.full(8, -3.0), 4.0, rng)[0]) == 0  # too few chains; no spread
+
+
+def test_tether_run_trims_at_the_level_ends(prior_dir, synthetic, tmp_path):
+    """A threshold low enough to trim something: the trimmed chain is a copy of its source at the next saved state's
+    start, the restarts are in the trace and the run carries on."""
+    inputs, _ = synthetic
+    nm = NovamacTether(prior=prior_dir, out_dir=tmp_path, name="trim", **inputs,
+                       **{**TETHER_FAST, "num_chains": 4, "tether_guide": "denoised", "tether_soften": 0.0, "tether_trim_sigma": 0.3})  # fmt: skip
+    trace = nm.sample()
+    assert int(trace["steps_done"]) == 3 * 8 + 16 and np.all(np.isfinite(trace["chunk_loglik"]))
+    steps, chains, sources = (np.asarray(trace[k]) for k in ("restart_step", "restart_chain", "restart_source"))
+    assert len(steps) > 0 and set(steps) <= {8, 16, 24} and np.all(chains != sources)
+    assert all(str(r).startswith("trim") for r in trace["restart_reason"])
+    nm.plot_progress()
+
+
 TETHER_FAST = dict(
     num_chains=2, num_integration_steps=2, nuisance_integration_steps=2, tether_prior_steps=2, chunk_steps=8, save_every=8,
     tether_levels=3, tether_cycles=8, tether_rho_start=1.0, hold_steps=16, hold_adapt_chunks=1, hold_settle_chunks=1,
@@ -189,7 +221,7 @@ def test_tether_run_denoised_guide(prior_dir, synthetic, tmp_path):
     """The guided tether: x tied to the denoised z."""
     inputs, _ = synthetic
     nm = NovamacTether(prior=prior_dir, out_dir=tmp_path, name="guided", **inputs, **{**TETHER_FAST, "tether_guide": "denoised", "tether_soften": 0.0, "tether_cycles": (8, 16, 8), "tether_rho_end": 0.05,
-                          "tether_hold_start": "z"})
+                          "tether_hold_start": "z", "tether_move": "joint", "tether_mean_shift": "excess", "tether_shift_samples": 2, "tether_shift_sigmas": 3})
     trace = nm.sample()  # also: cycles per level, a ladder that stops above sigma_min, and the hold entered from z
     assert str(trace["tether_guide"]) == "denoised" and np.all(trace["tether_tie_width"] < trace["tether_rho"])
     assert int(trace["steps_done"]) == 32 + 16 and list(trace["plateau_step"]) == [0, 8, 24] and nm.phase_of(32) == "tether" and nm.phase_of(33) == "hold"
