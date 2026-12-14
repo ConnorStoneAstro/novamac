@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from novamac.ddsum import as_pair, dd_add
 from novamac.hmc import (
     SCORE_FIELDS,
     adapt_step_size,
@@ -168,18 +169,25 @@ def test_reverse_diffusion_step_takes_the_prior_between_noise_levels(toy):
     assert np.all(np.abs(np.asarray(y)[:, :4]) <= 1.5 + 1e-5)
 
 
+def full(pair):
+    """A double-float total (hi, lo) as one float64 number."""
+    return float(pair[0]) + float(pair[1])
+
+
 def test_target_is_the_plain_posterior(toy):
-    """log L(x) + log p_t(x) with the likelihood at no extra variance, and its gradient."""
+    """log L(x) + log p_t(x) with the likelihood at no extra variance, and its
+    gradient; the values come as double-float pairs."""
     x = jnp.asarray(toy["prior_mean"]) + 0.3
     for t in (0.0, 0.4):
         (val, (ll, lp, score)), force = toy["target"].value_and_grad(x, t)
         exact = jax.value_and_grad(lambda z: toy["log_lik"](z, 0.0) + toy["log_prior"](z, t))(x)
-        assert float(val) == pytest.approx(float(exact[0]), rel=1e-5)
-        assert float(ll) == pytest.approx(float(toy["log_lik"](x, 0.0)), rel=1e-5) and float(lp) == pytest.approx(float(toy["log_prior"](x, t)), rel=1e-5)
+        assert full(val) == pytest.approx(float(exact[0]), rel=1e-5)
+        assert full(ll) == pytest.approx(float(toy["log_lik"](x, 0.0)), rel=1e-5) and full(lp) == pytest.approx(float(toy["log_prior"](x, t)), rel=1e-5)
         np.testing.assert_allclose(np.asarray(force), np.asarray(exact[1]), rtol=1e-4, atol=1e-5)
         np.testing.assert_allclose(np.asarray(score), np.asarray(jax.grad(toy["log_prior"])(x, t)), rtol=1e-5, atol=1e-6)
         ll_p, lp_p, g_ll, score_p = toy["target"].parts(x, t)
         np.testing.assert_allclose(np.asarray(g_ll + score_p), np.asarray(force), rtol=1e-6)
+        assert float(ll_p) == float(ll[0]) and float(lp_p) == float(lp[0])  # parts gives the float32 values
 
 
 def test_scene_only_force_matches_the_masked_gradient(toy):
@@ -188,8 +196,8 @@ def test_scene_only_force_matches_the_masked_gradient(toy):
     x = jnp.asarray(toy["prior_mean"]) + 0.6
     (v_full, aux_full), g_full = toy["target"].value_and_grad(x, 0.3)
     (v_s, aux_s), g_s = toy["target_scene"].value_and_grad(x, 0.3)
-    assert float(v_s) == pytest.approx(float(v_full), rel=1e-6)
-    assert float(aux_s[0]) == pytest.approx(float(aux_full[0]), rel=1e-6)
+    assert full(v_s) == pytest.approx(full(v_full), rel=1e-6)
+    assert full(aux_s[0]) == pytest.approx(full(aux_full[0]), rel=1e-6)
     # the force = likelihood gradient (scene only in the scene target) + prior score (both)
     expected = (g_full - aux_full[2]) * toy["scene_mask"] + aux_full[2]
     np.testing.assert_allclose(np.asarray(g_s), np.asarray(expected), rtol=1e-5, atol=1e-6)
@@ -208,12 +216,12 @@ def test_cached_prior_reproduces_the_fresh_evaluation(toy):
     lp, score = target.prior_vg(x, t0)
     cached = target.value_and_grad_cached(x, lp, score)
     for a, b in zip(jax.tree.leaves(fresh), jax.tree.leaves(cached)):
-        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6)
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6, atol=1e-9)
     x_moved = x.at[4].add(0.7)
-    lp_moved = lp - toy["nuisance_log_prior"](x) + toy["nuisance_log_prior"](x_moved)
+    lp_moved = dd_add(lp, as_pair(toy["nuisance_log_prior"](x_moved) - toy["nuisance_log_prior"](x)))
     (v_f, (ll_f, lp_f, _)), g_f = target.value_and_grad(x_moved, t0)
     (v_c, (ll_c, lp_c, _)), g_c = target.value_and_grad_cached(x_moved, lp_moved, score)
-    assert float(v_c) == pytest.approx(float(v_f), rel=1e-5) and float(lp_c) == pytest.approx(float(lp_f), rel=1e-5)
+    assert full(v_c) == pytest.approx(full(v_f), rel=1e-5) and full(lp_c) == pytest.approx(full(lp_f), rel=1e-5)
     np.testing.assert_allclose(np.asarray(g_c)[:4], np.asarray(g_f)[:4], rtol=1e-5, atol=1e-6)
 
 

@@ -5,7 +5,9 @@ import astrophot as ap
 import jax.numpy as jnp
 import numpy as np
 
+from .ddsum import as_pair, dd_add, dd_scale, dd_sum
 from .host_prior import Prior, VESDE, load_prior
+from .host_prior._net import NCSNppEncoderEnergy, NCSNppEnergy, energy_map
 
 
 def training_floor(prior):
@@ -35,6 +37,34 @@ def training_floor(prior):
     pedestal = (floor if given is None else float(given)) if floor > 0 else 0.0
     sky = float(prior.transform.soften(np.zeros(()), floor, pedestal))
     return floor, pedestal, sky
+
+
+def host_log_prob_pair(prior, x, sigma, pixel_offset=0.0):
+    """
+    The host prior's log density of one scene x (the prior's own coordinate)
+    at noise level sigma as a double-float pair (ddsum): the same per-pixel
+    terms as prior.log_prob(x, sigma, pixel_offset), the typical per-pixel
+    level `pixel_offset` taken off each before the sum, added with TwoSums
+    instead of a plain float32 sum. The networks' energy maps are read
+    directly (an encoder prior has one per resolution, each cell standing for
+    the area of the scene pixels it covers); any other model falls back on
+    its plain total.
+    """
+    model = prior.model
+    batched, _ = prior._as_batch(x)
+    if batched.shape[0] != 1:
+        raise ValueError(f"one scene at a time, got a batch of {batched.shape[0]}")
+    x1, sigma = batched[0], jnp.asarray(sigma, batched.dtype)
+    if isinstance(model, NCSNppEncoderEnergy):
+        size = x1.shape[-1]
+        parts = []
+        for emap, offset in zip(model.energy_maps(x1, sigma), model.offsets):
+            area = (size / emap.shape[-1]) ** 2  # a power of four, so the scaling is exact
+            parts.append(dd_scale(dd_sum(-(emap - offset(sigma) - pixel_offset)), area))
+        return dd_add(*parts)
+    if isinstance(model, NCSNppEnergy):
+        return dd_sum(-(energy_map(model.net(x1, sigma), sigma, model.net.config.energy_form, model.data_std) - pixel_offset))
+    return as_pair(prior.log_prob(x1, sigma, pixel_offset))
 
 
 def build_prior(
@@ -183,7 +213,7 @@ def build_prior(
         return _nuisance_log_prior(self)
 
     @ap.param.forward
-    def log_prior(self, t=0.0):
+    def log_prior(self, t=0.0, pair=False):
         """
         Unnormalized log prior. `t` in [0, 1] is the diffusion time of the
         host-galaxy prior: the pixel prior is evaluated at noise level
@@ -199,6 +229,10 @@ def build_prior(
         typical per-pixel energy at each sigma so the float32 total stays
         small enough to resolve Metropolis differences. A function of sigma
         alone leaves every ratio at fixed t unchanged.
+
+        The sum over the scene pixels is a double-float one (ddsum): with
+        `pair` the result is the pair (hi, lo), for the Metropolis tests of
+        the sampler; otherwise hi, the float32 nearest to the sum.
         """
         lp = _nuisance_log_prior(self)
         # Prior on pixel fluxes (in the prior's own units: the scene scale absorbs the rest)
@@ -207,8 +241,8 @@ def build_prior(
         sigma = prior_sde.sigma(t)  # the sampler's schedule (sigma_min raised by prior_t_min)
         offset_fn = getattr(self.meta, "prior_energy_offset", None)
         pixel_offset = offset_fn(sigma) if offset_fn is not None else 0.0
-        lp = lp + host_prior.log_prob(log_pix, sigma, pixel_offset)
-        return lp
+        total = dd_add(host_log_prob_pair(host_prior, log_pix, sigma, pixel_offset), as_pair(jnp.asarray(lp, log_pix.dtype)))
+        return total if pair else total[0]
 
     model.log_prior_nuisance = types.MethodType(log_prior_nuisance, model)
     model.log_prior = types.MethodType(log_prior, model)

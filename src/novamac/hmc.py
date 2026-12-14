@@ -55,6 +55,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .ddsum import as_pair, dd_add, dd_diff, dd_sum, value_and_grad_dd
+
 # Names of the per-chunk score diagnostics returned by make_score_fn
 SCORE_FIELDS = (
     "lik_norm",  # ||grad log L|| over the full parameter vector
@@ -74,7 +76,9 @@ def make_log_parts(model, group1):
     Jitted log_lik(x, extra_var), log_prior(x, t) and images(x) with x the
     group-0 parameter vector in caskade's unconstrained space. extra_var is
     added to the variance of every data pixel (a scalar or one value per
-    flattened data pixel; zero for the plain likelihood).
+    flattened data pixel; zero for the plain likelihood). With the keyword
+    pair=True the two log densities return their total as a double-float
+    pair (ddsum), which is what the kernels' Metropolis tests take.
 
     The ValidContext is entered *inside* each function on purpose: caskade's
     valid_context is a plain Python flag read when the forward methods are
@@ -86,8 +90,8 @@ def make_log_parts(model, group1):
         with ck.ValidContext(model):
             return method(params=(x, group1), **kwargs)
 
-    log_lik = jax.jit(lambda x, extra_var: call(model.log_likelihood, x, extra_var=extra_var))
-    log_prior = jax.jit(lambda x, t: call(model.log_prior, x, t=t))
+    log_lik = jax.jit(lambda x, extra_var, pair=False: call(model.log_likelihood, x, extra_var=extra_var, pair=pair), static_argnames="pair")
+    log_prior = jax.jit(lambda x, t, pair=False: call(model.log_prior, x, t=t, pair=pair), static_argnames="pair")
     images = jax.jit(lambda x: call(model.model_image_flat, x))
     return log_lik, log_prior, images
 
@@ -122,17 +126,18 @@ def make_nuisance_log_lik(model, group1, scene_param):
     afterwards would compute and throw away at every leapfrog step of the
     non-scene transition. Not jitted: it is traced inside the kernel that
     uses it. Only valid while the scene is in group 0 and is the model's
-    only group-2 candidate (checked)."""
+    only group-2 candidate (checked). pair=True returns the total as a
+    double-float pair (ddsum)."""
     if scene_param.group != 0:
         raise ValueError(f"the scene parameter {scene_param.name} is in group {scene_param.group}, expected 0")
 
-    def log_lik_nuisance(x_nuis, scene, extra_var):
+    def log_lik_nuisance(x_nuis, scene, extra_var, pair=False):
         scene_param.group = 2
         try:
             if model.dynamic_param_groups != (0, 1, 2):
                 raise ValueError(f"unexpected parameter groups {model.dynamic_param_groups} with the scene in group 2")
             with ck.ValidContext(model):
-                return model.log_likelihood(params=(x_nuis, group1, scene), extra_var=extra_var)
+                return model.log_likelihood(params=(x_nuis, group1, scene), extra_var=extra_var, pair=pair)
         finally:
             scene_param.group = 0
 
@@ -150,25 +155,26 @@ def make_scene_log_lik(model, group1, scene_param):
     respect to the scene alone spares the renderer the PSF and alignment
     adjoints. Same mechanism as make_nuisance_log_lik: at trace time the
     other parameters are moved to caskade group 2 and the model called with
-    params=(x_scene, group1, x_nuis).
+    params=(x_scene, group1, x_nuis). pair=True returns the total as a
+    double-float pair (ddsum).
     """
     if scene_param.group != 0:
         raise ValueError("the scene parameter must be in group 0")
     others = [p for p in model.dynamic_params if p.group == 0 and p is not scene_param]
 
-    def log_lik_scene(x_scene, x_nuis, extra_var):
+    def log_lik_scene(x_scene, x_nuis, extra_var, pair=False):
         for p in others:
             p.group = 2
         try:
             if model.dynamic_param_groups != (0, 1, 2):
                 raise ValueError(f"unexpected parameter groups {model.dynamic_param_groups}")
             with ck.ValidContext(model):
-                return model.log_likelihood(params=(x_scene, group1, x_nuis), extra_var=extra_var)
+                return model.log_likelihood(params=(x_scene, group1, x_nuis), extra_var=extra_var, pair=pair)
         finally:
             for p in others:
                 p.group = 0
 
-    return jax.jit(log_lik_scene)
+    return jax.jit(log_lik_scene, static_argnames="pair")
 
 
 def flat_index(model, group=0):
@@ -220,9 +226,14 @@ class Target:
     The two terms are kept apart because the kernel and the diagnostics need
     them apart: the trace logs log L and log p separately, the score
     diagnostics compare the two gradients, and the prior's value and score at
-    a state can be handed back in (parts_cached / value_and_grad_cached) so a
-    state whose scene has not changed costs one likelihood render and no
-    prior evaluation.
+    a state can be handed back in (value_and_grad_cached) so a state whose
+    scene has not changed costs one likelihood render and no prior
+    evaluation.
+
+    The values are double-float pairs (ddsum: (hi, lo) with hi the float32
+    value and lo what it could not hold), so that the kernels can take the
+    difference of two of them without rounding. log_lik and log_prior may
+    return a pair or a plain number (lo is then zero).
 
     With `lik_scene` (make_scene_log_lik) and the complementary index arrays
     `scene_idx` / `nuisance_idx`, the likelihood's gradient is taken with
@@ -237,40 +248,40 @@ class Target:
         self.lik_scene = lik_scene
         self.scene_idx = None if scene_idx is None else jnp.asarray(scene_idx)
         self.nuisance_idx = None if nuisance_idx is None else jnp.asarray(nuisance_idx)
-        self.prior_vg = jax.value_and_grad(log_prior)
-        self.lik_vg = jax.value_and_grad(lambda x: log_lik(x, jnp.zeros(())))
+        self.prior_vg = value_and_grad_dd(log_prior)  # (x, t) -> (log p_t as a pair, score)
+        self.lik_vg = value_and_grad_dd(lambda x: log_lik(x, jnp.zeros(())))
 
     def lik_force(self, x):
-        """(log L, its gradient at x): with respect to every coordinate, or
-        to the scene coordinates only (zero elsewhere) when lik_scene is set."""
+        """(log L as a pair, its gradient at x): with respect to every
+        coordinate, or to the scene coordinates only (zero elsewhere) when
+        lik_scene is set."""
         if self.lik_scene is None:
             return self.lik_vg(x)
         sidx, nidx = self.scene_idx, self.nuisance_idx
-        ll, g_s = jax.value_and_grad(lambda s: self.lik_scene(s, x[nidx], jnp.zeros(())))(x[sidx])
+        ll, g_s = value_and_grad_dd(lambda s: self.lik_scene(s, x[nidx], jnp.zeros(())))(x[sidx])
         return ll, jnp.zeros_like(x).at[sidx].set(g_s)
 
     def parts(self, x, t):
-        """(log L, log p_t, grad log L, score), the score being grad log p_t."""
+        """(log L, log p_t, grad log L, score), the score being grad log p_t
+        and the two values plain float32 numbers."""
         lp, score = self.prior_vg(x, t)
-        return self.parts_cached(x, lp, score)
-
-    def parts_cached(self, x, lp, score):
-        """parts() with the prior's value and score at x supplied, for a state
-        at which they are already known: only the likelihood is evaluated."""
         ll, g_ll = self.lik_force(x)
-        return ll, lp, g_ll, score
+        return ll[0], lp[0], g_ll, score
 
     def value_and_grad(self, x, t):
         """((log pi_t, (log L, log p_t, score)), force), the shape
-        jax.value_and_grad(has_aux=True) gives. The prior's value and score
-        ride along so the caller can reuse them (value_and_grad_cached)."""
-        ll, lp, g_ll, score = self.parts(x, t)
-        return (ll + lp, (ll, lp, score)), g_ll + score
+        jax.value_and_grad(has_aux=True) gives, the three values as pairs.
+        The prior's value and score ride along so the caller can reuse them
+        (value_and_grad_cached)."""
+        lp, score = self.prior_vg(x, t)
+        return self.value_and_grad_cached(x, lp, score)
 
     def value_and_grad_cached(self, x, lp, score):
-        """value_and_grad with the prior's (value, score) at x supplied (parts_cached)."""
-        ll, lp, g_ll, score = self.parts_cached(x, lp, score)
-        return (ll + lp, (ll, lp, score)), g_ll + score
+        """value_and_grad with the prior's (value as a pair, score) at x
+        supplied, for a state at which they are already known: only the
+        likelihood is evaluated."""
+        ll, g_ll = self.lik_force(x)
+        return (dd_add(ll, lp), (ll, lp, score)), g_ll + score
 
 
 def make_target(log_lik, log_prior, lik_scene=None, scene_idx=None, nuisance_idx=None):
@@ -492,7 +503,7 @@ def make_hold_runner(
         wall_center, wall_half = jnp.asarray(wall_center), jnp.asarray(wall_half)
 
     def in_box(val, x):
-        return jnp.where(jnp.all(jnp.abs(x) * scene_mask <= bound), val, -jnp.inf)
+        return jnp.where(jnp.all(jnp.abs(x) * scene_mask <= bound), val[0], -jnp.inf), val[1]
 
     def scene_value_and_grad(x):
         (val, aux), g = target.value_and_grad(x, jnp.zeros((), x.dtype))
@@ -507,12 +518,13 @@ def make_hold_runner(
         # is a non-differentiated argument (see make_nuisance_log_lik) and
         # the returned gradient is zero there
         def logp(y_nuis):
-            ll = nuisance_log_lik(y_nuis, y[sidx], jnp.zeros(()))
+            ll = as_pair(nuisance_log_lik(y_nuis, y[sidx], jnp.zeros(())))
             lpn = nuisance_log_prior(y.at[nidx].set(y_nuis))
-            return ll + lpn, (ll, lpn)
+            hi, lo = dd_add(ll, as_pair(lpn))
+            return hi, (lo, (ll[0], lpn))
 
-        (val, aux), g_nuis = jax.value_and_grad(logp, has_aux=True)(y[nidx])
-        return (val, aux), jnp.zeros_like(y).at[nidx].set(g_nuis)
+        (hi, (lo, aux)), g_nuis = jax.value_and_grad(logp, has_aux=True)(y[nidx])
+        return ((hi, lo), aux), jnp.zeros_like(y).at[nidx].set(g_nuis)
 
     def reflect(x):
         # scene coordinates folded back into the box (no-op when the bound is
@@ -528,11 +540,12 @@ def make_hold_runner(
         """One HMC transition of the coordinates in `active`: `n_leap` leapfrog
         steps of size `step_size` on `value_and_grad`, with `start` its value
         at x. Returns the new state, (log density, aux) there,
-        (accept_prob, log_alpha, divergent) and the aux of the initial state."""
+        (accept_prob, log_alpha, divergent) and the aux of the initial state.
+        The log density and the kinetic energy are double-float pairs."""
         velocity_scale = inv_mass * active
 
         def kinetic(p):
-            return 0.5 * jnp.sum(velocity_scale * p * p)
+            return dd_sum(0.5 * velocity_scale * p * p)
 
         (lp0, aux0), g0 = start
         key_momentum, key_accept = jax.random.split(key)
@@ -554,28 +567,29 @@ def make_hold_runner(
         x1, p1, lp1, aux1 = jax.lax.fori_loop(0, n_leap, leap, (x, p, lp0, aux0))
         ke1 = kinetic(p1)
 
-        # lp is the log density with the prior's typical per-pixel energy
-        # level subtracted inside its sum (sampler.calibrate_prior_offset),
-        # so the float32 totals stay small enough for this difference to be
-        # meaningful; the raw totals are ~1e7.
-        log_alpha = (lp1 - ke1) - (lp0 - ke0)
+        # The change of (log density - kinetic energy) between the two ends,
+        # from the pairs: the totals are 1e4 to 1e5 and a plain float32
+        # difference of them would carry the rounding of their sums (ddsum).
+        # The prior's typical per-pixel energy level is subtracted inside
+        # its sum as well (sampler.calibrate_prior_offset): its raw total
+        # is ~1e7.
+        log_alpha = dd_diff(lp1, lp0) - dd_diff(ke1, ke0)
         log_alpha = jnp.where(jnp.isfinite(log_alpha), log_alpha, -jnp.inf)
         # Recovery, not a Metropolis move: a chain whose current density is
         # non-finite (which no valid state has) takes the first finite
         # proposal instead of rejecting forever.
-        log_alpha = jnp.where(jnp.isfinite(lp0) | ~jnp.isfinite(lp1 - ke1), log_alpha, jnp.inf)
+        log_alpha = jnp.where(jnp.isfinite(lp0[0]) | ~jnp.isfinite(lp1[0] - ke1[0]), log_alpha, jnp.inf)
         accept_prob = jnp.minimum(1.0, jnp.exp(log_alpha))
         accept = jax.random.uniform(key_accept, dtype=x.dtype) < accept_prob
         divergent = log_alpha < -1000.0
 
         x = jnp.where(accept, x1, x)
-        lp = jnp.where(accept, lp1, lp0)
-        aux = jax.tree.map(lambda new, old: jnp.where(accept, new, old), aux1, aux0)
+        lp, aux = jax.tree.map(lambda new, old: jnp.where(accept, new, old), (lp1, aux1), (lp0, aux0))
         return x, (lp, aux), (accept_prob, log_alpha, divergent), aux0
 
     def single_chain(key, x, step_size, step_size_nuis, inv_mass, active):
         def step(carry, key):
-            # carry: the state, and the prior's value and score at it
+            # carry: the state, and the prior's value (a pair) and score at it
             x, lpr, score = carry
             # the step's key is split in three and the first is not used;
             # changing the split changes every chain's random stream
@@ -592,8 +606,8 @@ def make_hold_runner(
             # the logged density describes the state returned: the likelihood
             # after the non-scene move, and the prior with its non-scene part
             # swapped (the host prior term is the scene transition's, unchanged)
-            lpr = lpr - lpn_start + lpn
-            return (x, lpr, score), (ll + lpr, ll, lpr) + stats + stats_nuis
+            lpr = dd_add(lpr, as_pair(lpn - lpn_start))
+            return (x, lpr, score), (ll + lpr[0], ll, lpr[0]) + stats + stats_nuis
 
         keys = jax.random.split(key, chunk_steps)
         lpr0, score0 = target.prior_vg(x, jnp.zeros((), x.dtype))

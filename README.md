@@ -108,6 +108,7 @@ data.
 | `pace.py` | the rules by which a chain decides to leave a level |
 | `hmc.py` | model wrappers, the hold's HMC kernel, the exact refresh of the sky levels and fluxes, step size adaptation |
 | `sampler.py` | parameter blocks and their release, prior energy offset, mass matrix, chain-file writers |
+| `ddsum.py` | double-float sums in float32, so the acceptance test of an HMC transition does not depend on how the log density's terms are added up |
 | `jacobian.py` | the analytic curvature and Jacobian diagonal of the scene that the masses and the softened likelihood use |
 | `init_scene.py` | the initial estimates from the data: drizzle stack, soft threshold, the prior's flux transform, border sky, initial fluxes; the AstroPhot array convention |
 | `products.py` | the files a run writes and their readers |

@@ -4,6 +4,7 @@ import numpy as np
 import astrophot as ap
 import jax.numpy as jnp
 
+from .ddsum import dd_sum
 from .psf import moffat_to_shape, shape_to_moffat
 
 
@@ -336,7 +337,7 @@ def build_likelihood(
         noise_dev = {k: jnp.asarray(v, dtype=jnp.asarray(model.target.flatten("data")).dtype) for k, v in noise.items()}
 
     @ap.param.forward
-    def log_likelihood(self, extra_var=0.0):
+    def log_likelihood(self, extra_var=0.0, pair=False):
         """
         Gaussian log likelihood (up to a constant) of the model wrt the target
         images, ignoring masked pixels.
@@ -350,6 +351,10 @@ def build_likelihood(
         floor + gain * max(model, 0) + extra_var and the Gaussian's
         normalisation, which now depends on the model, is part of the result:
         -1/2 sum((data - model)^2 / variance + ln(variance / plane)).
+
+        The sum over the pixels is a double-float one (ddsum): with `pair`
+        the result is the pair (hi, lo), for the Metropolis tests of the
+        sampler; otherwise hi, the float32 nearest to the sum.
         """
         model = self().flatten("data")
         data = self.target[self.window]
@@ -359,12 +364,13 @@ def build_likelihood(
             data = data.flatten("data")
             # where() rather than multiplying by ~mask so that masked pixels with
             # zero or infinite variance cannot inject nan
-            chi2 = ap.backend.where(mask, 0.0, (data - model) ** 2 / variance)
-            return -0.5 * ap.backend.sum(chi2)
+            total = dd_sum(-0.5 * ap.backend.where(mask, 0.0, (data - model) ** 2 / variance))
+            return total if pair else total[0]
         data = data.flatten("data")
         variance = jnp.maximum(noise_dev["floor"] + noise_dev["gain"] * jnp.maximum(model, 0.0), noise_dev["vmin"]) + extra_var
         terms = (data - model) ** 2 / variance + jnp.log(variance / noise_dev["ref"])
-        return -0.5 * ap.backend.sum(ap.backend.where(mask, 0.0, terms))
+        total = dd_sum(-0.5 * ap.backend.where(mask, 0.0, terms))
+        return total if pair else total[0]
 
     model.log_likelihood = types.MethodType(log_likelihood, model)
 

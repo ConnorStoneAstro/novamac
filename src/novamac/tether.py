@@ -83,6 +83,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .ddsum import as_pair, dd_add, dd_diff, dd_sum, value_and_grad_dd
 from .hmc import fold_into_box, make_reverse_diffusion_step
 
 
@@ -95,17 +96,30 @@ def hmc_transition(key, q, step_size, inv_mass, active, n_leap, vg, reflect=None
     q or a scalar) and `active` (1 for the coordinates that move, 0 for frozen
     ones; an array or a scalar).
 
-    vg(q) -> ((log density, aux), gradient). `reflect(q)` -> (q folded into
-    its box, which coordinates crossed a wall an odd number of times) puts
-    reflecting walls in the leapfrog. Returns (q, (log density, aux),
+    vg(q) -> ((log density, aux), gradient), the log density a double-float
+    pair (ddsum) or a plain number. `reflect(q)` -> (q folded into its box,
+    which coordinates crossed a wall an odd number of times) puts reflecting
+    walls in the leapfrog. Returns (q, (log density as a pair, aux),
     gradient, acceptance probability, log Metropolis ratio), the first three
     at the state returned. A non-finite proposal is rejected.
+
+    The log Metropolis ratio is the change of (log density - kinetic energy)
+    between the two ends of the trajectory, taken from the pairs: the totals
+    are 1e4 to 1e5, and a plain float32 difference of them would carry the
+    rounding of their sums, which depends on the order of the additions and
+    so on the machine.
     """
     velocity_scale = inv_mass * active
-    (lp0, aux0), g0 = vg(q)
+    kinetic = lambda p: dd_sum(0.5 * velocity_scale * p * p)  # noqa: E731
+
+    def vg_pair(q):
+        (lp, aux), g = vg(q)
+        return (as_pair(lp), aux), g
+
+    (lp0, aux0), g0 = vg_pair(q)
     key_p, key_u = jax.random.split(key)
     p = jax.random.normal(key_p, q.shape, q.dtype) / jnp.sqrt(inv_mass) * active
-    ke0 = 0.5 * jnp.sum(velocity_scale * p * p)
+    ke0 = kinetic(p)
     p = p + 0.5 * step_size * g0 * active
 
     def leap(i, state):
@@ -114,13 +128,13 @@ def hmc_transition(key, q, step_size, inv_mass, active, n_leap, vg, reflect=None
         if reflect is not None:
             q, flipped = reflect(q)
             p = jnp.where(flipped, -p, p)
-        (lp, aux), g = vg(q)
+        (lp, aux), g = vg_pair(q)
         p = p + step_size * g * active * jnp.where(i == n_leap - 1, 0.5, 1.0)
         return q, p, lp, aux, g
 
     q1, p1, lp1, aux1, g1 = jax.lax.fori_loop(0, n_leap, leap, (q, p, lp0, aux0, g0))
-    ke1 = 0.5 * jnp.sum(velocity_scale * p1 * p1)
-    log_alpha = (lp1 - ke1) - (lp0 - ke0)
+    ke1 = kinetic(p1)
+    log_alpha = dd_diff(lp1, lp0) - dd_diff(ke1, ke0)
     log_alpha = jnp.where(jnp.isfinite(log_alpha) & jnp.all(jnp.isfinite(q1)), log_alpha, -jnp.inf)
     accept_prob = jnp.minimum(1.0, jnp.exp(log_alpha))
     accept = jax.random.uniform(key_u, dtype=q.dtype) < accept_prob
@@ -160,7 +174,9 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
     the non-scene move's own prior term replaces in the logged density.
     lik_scene(x_scene, x_nuis, extra_var) is hmc.make_scene_log_lik,
     nuisance_log_lik / nuisance_log_prior hmc.make_nuisance_log_lik /
-    make_nuisance_log_prior. prior_scale is the prior's data_std s.
+    make_nuisance_log_prior. log_prior, lik_scene and nuisance_log_lik may
+    return their total as a double-float pair (ddsum), which the Metropolis
+    tests then use in full, or as a plain number. prior_scale is the prior's data_std s.
     wall_idx / wall_center / wall_half put reflecting walls on non-scene
     coordinates (x[wall_idx] stays within wall_center +- wall_half).
 
@@ -189,8 +205,8 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
         rho = sigma_fn(t)
         w2 = rho**2 * prior_scale**2 / (rho**2 + prior_scale**2)  # the tie's variance r^2
         x_ref = x  # the non-scene entries the prior's evaluations carry (a constant in z)
-        prior_vg = jax.value_and_grad(lambda zz: log_prior(x_ref.at[sidx].set(zz), t))
-        prior_gv = lambda zz: prior_vg(zz)[::-1]  # noqa: E731  (score, log prior): the form jax.linearize takes
+        prior_vg = value_and_grad_dd(lambda zz: log_prior(x_ref.at[sidx].set(zz), t))
+        prior_gv = lambda zz: prior_vg(zz)[::-1]  # noqa: E731  (score, log prior as a pair): the form jax.linearize takes
         lpn_ref = nuisance_log_prior(x_ref)
         active_n = (t <= t_release).astype(x.dtype) * jnp.zeros(x.shape, x.dtype).at[nidx].set(1.0)
         inv_mass_q = jnp.concatenate([inv_mass_x, jnp.broadcast_to(jnp.asarray(inv_mass_z, x.dtype), (n_s,))])
@@ -203,11 +219,12 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
             # joint move: q = (scene x, z) on L(x) N(x; D(z) - shift, r^2) p_rho(z)
             def vg_q(q):
                 xs, zz = q[:n_s], q[n_s:]
-                ll, g_ll = jax.value_and_grad(lambda s: lik_scene(s, x_nuis, extra_var))(xs)
+                ll, g_ll = value_and_grad_dd(lambda s: lik_scene(s, x_nuis, extra_var))(xs)
                 g, hvp, lp = jax.linearize(prior_gv, zz, has_aux=True)
                 d = zz + rho**2 * g - shift - xs  # D(z) - shift - x
                 g_z = g - (d + rho**2 * hvp(d)) / w2  # the tie's force on z through D(z): -(1 + rho^2 H) d / r^2
-                return (ll + lp - 0.5 * jnp.sum(d * d) / w2, (ll, lp, g)), jnp.concatenate([g_ll + d / w2, g_z])
+                tie = dd_sum(-0.5 * d * d / w2)
+                return (dd_add(ll, lp, tie), (ll[0], lp[0], g)), jnp.concatenate([g_ll + d / w2, g_z])
 
             q, (_, (ll, lpz, gz)), _, acc, la = hmc_transition(key_q, jnp.concatenate([x[sidx], z]), step, inv_mass_q, 1.0, n_leap, vg_q)
             xs, z = q[:n_s], q[n_s:]
@@ -220,12 +237,13 @@ def make_tether_runner(log_prior, lik_scene, sigma_fn, scene_idx, nuisance_idx, 
 
                 def vg_n(y):
                     def logp(y_nuis):
-                        ll = nuisance_log_lik(y_nuis, xs, extra_var)
+                        ll = as_pair(nuisance_log_lik(y_nuis, xs, extra_var))
                         lpn = nuisance_log_prior(y.at[nidx].set(y_nuis))
-                        return ll + lpn, (ll, lpn)
+                        hi, lo = dd_add(ll, as_pair(lpn))
+                        return hi, (lo, (ll[0], lpn))
 
-                    (val, aux), g_n = jax.value_and_grad(logp, has_aux=True)(y[nidx])
-                    return (val, aux), jnp.zeros_like(y).at[nidx].set(g_n)
+                    (hi, (lo, aux)), g_n = jax.value_and_grad(logp, has_aux=True)(y[nidx])
+                    return ((hi, lo), aux), jnp.zeros_like(y).at[nidx].set(g_n)
 
                 x, (_, (ll, lpn)), _, acc_n, la_n = hmc_transition(key_n, x, step_n, inv_mass, active_n, n_leap_nuis, vg_n,
                                                                     reflect=reflect if walls else None)  # fmt: skip

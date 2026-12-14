@@ -23,6 +23,7 @@ wrong, for use at scale when a run misbehaves:
 
 import json
 import warnings
+from functools import partial
 
 import caskade as ck
 import h5py
@@ -165,7 +166,7 @@ def diagnose_stall(nm, n_last=4):
         calibrate_prior_offset(model, np.asarray(x_init)[trace["scene_idx"]].reshape(pix.I.shape), jax.random.key(123), len(trace["prior_offset_sigma"]))
         out("prior energy offset installed (as in the sampler)")
     log_lik, log_prior, _ = make_log_parts(model, group1)
-    target = make_target(log_lik, log_prior)
+    target = make_target(partial(log_lik, pair=True), partial(log_prior, pair=True))  # double-float totals, as the sampler's kernels take them
     t0 = jnp.zeros((), DTYPE)
     finals = []
     with h5py.File(nm.files.chains, "r") as h5:
@@ -186,18 +187,19 @@ def diagnose_stall(nm, n_last=4):
     worst = int(np.nanargmin(np.nanmean(trace["accept_prob"][starts[-1] : ends[-1]], axis=0)))
     x = finals[worst]
     value_and_grad = jax.jit(lambda y: target.value_and_grad(y, t0))
+    full = lambda pair: float(pair[0]) + float(pair[1])  # noqa: E731  (a double-float total, in float64)
     (lp_a, _), g_full = value_and_grad(x)
     (lp_b, _), _ = value_and_grad(x + 0.0)
-    lp_a, lp_b = float(lp_a), float(lp_b)
+    lp_a, lp_b = full(lp_a), full(lp_b)
     out(f"log density resolution at the last state of chain {worst} (the Metropolis test needs ~0.01); "
         f"matmul precision = {_backend.MATMUL_PRECISION}, backend = {jax.default_backend()}:")
-    out(f"  same state evaluated twice: {lp_a:.6f} vs {lp_b:.6f} (difference {lp_b - lp_a:.3g}; nonzero = GPU reduction nondeterminism)")
+    out(f"  same state evaluated twice: {lp_a:.6f} vs {lp_b:.6f} (difference {lp_b - lp_a:.3g}; nonzero = the terms themselves differ between two evaluations on this device)")
     for name in ("scene", "alignment", "psf", "ps_center"):
         if name not in blocks or len(blocks[name]) == 0:
             continue
         i = int(np.asarray(blocks[name])[0])
         for d in (1e-2, 1e-3, 1e-4):
-            meas = float(value_and_grad(x.at[i].add(d))[0][0]) - lp_a
+            meas = full(value_and_grad(x.at[i].add(d))[0][0]) - lp_a
             out(f"  {name:10s} coord {i}: shift {d:g} -> measured change {meas:+.5f}, gradient predicts {float(g_full[i]) * d:+.5f}")
     la_hold = trace["log_alpha"][hold_start : int(trace["steps_done"])]
     la_hold = la_hold[np.isfinite(la_hold)]

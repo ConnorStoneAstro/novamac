@@ -51,6 +51,7 @@ the same Novamac again.
 
 import json
 import traceback
+from functools import partial
 
 import caskade as ck
 import jax
@@ -934,16 +935,19 @@ class Novamac:
                      "wall_half": np.full(len(center_idx), self.ps_position_range, dtype=np.float32)}  # fmt: skip
             log(f"point source position walled to +-{self.ps_position_range:g} arcsec of the input position (reflecting)")
 
-        # Kernels
+        # Kernels. Their Metropolis tests take the log densities as double-float pairs (ddsum): the totals are too
+        # large for a float32 difference of them to be the same on every machine
+        as_pairs = lambda f: partial(f, pair=True)  # noqa: E731
         tether_run = make_tether_runner(
-            log_prior, log_lik_scene, sigma_fn, scene_idx, nuisance_idx, n_chunk, prior_scale, log_lik_nuisance, log_prior_nuisance,
-            int(self.num_integration_steps), int(self.nuisance_integration_steps), **walls,
+            as_pairs(log_prior), as_pairs(log_lik_scene), sigma_fn, scene_idx, nuisance_idx, n_chunk, prior_scale,
+            as_pairs(log_lik_nuisance), log_prior_nuisance, int(self.num_integration_steps), int(self.nuisance_integration_steps), **walls,
         )  # fmt: skip
         lower = make_lower_fn(log_prior, sigma_fn, scene_idx, int(self.tether_lower_steps), self.max_abs_log_scene)
         hold_target = make_target(log_lik, log_prior)
-        hold_target_scene = make_target(log_lik, log_prior, lik_scene=log_lik_scene, scene_idx=scene_idx, nuisance_idx=nuisance_idx)
+        hold_target_scene = make_target(as_pairs(log_lik), as_pairs(log_prior), lik_scene=as_pairs(log_lik_scene),
+                                        scene_idx=scene_idx, nuisance_idx=nuisance_idx)  # fmt: skip
         hold_run = make_hold_runner(
-            hold_target_scene, int(self.num_integration_steps), n_chunk, as_dev(scene_mask), log_lik_nuisance, log_prior_nuisance,
+            hold_target_scene, int(self.num_integration_steps), n_chunk, as_dev(scene_mask), as_pairs(log_lik_nuisance), log_prior_nuisance,
             int(self.nuisance_integration_steps), scene_idx, nuisance_idx, max_abs_scene=self.max_abs_log_scene, **walls,
         )  # fmt: skip
         score_fn = make_score_fn(hold_target, scene_idx)
