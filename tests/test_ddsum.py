@@ -75,13 +75,14 @@ def test_pairs_add_scale_and_difference_without_cancellation():
 
 
 def test_acceptance_does_not_depend_on_the_size_of_the_totals():
-    """The same Gaussian target written with a constant added to every term of
-    its log density: the trajectory is the same, so the log Metropolis ratio
-    must be. With double-float totals it is, to 1e-4; with plain float32
-    sums a total of 2e5 quantises it to 1/64."""
+    """The same Gaussian target with a constant in its log density (as many
+    constant terms as it has coordinates, so the terms that depend on the
+    state are the same numbers either way): the trajectory is the same, so
+    the log Metropolis ratio must be. With double-float totals it is, to
+    1e-5; with plain float32 sums a total of 2e5 quantises it to 1/64."""
     n = 8192
     scale = jnp.asarray(np.random.default_rng(2).uniform(0.5, 2.0, n), jnp.float32)
-    terms = lambda q, offset: offset - 0.5 * (q / scale) ** 2  # noqa: E731
+    terms = lambda q, offset: jnp.concatenate([-0.5 * (q / scale) ** 2, jnp.full(n, offset, jnp.float32)])  # noqa: E731
 
     def run(offset, pairs, key):
         def vg(q):
@@ -98,7 +99,7 @@ def test_acceptance_does_not_depend_on_the_size_of_the_totals():
     log_alpha = lambda offset, pairs: np.asarray(jax.jit(jax.vmap(lambda k: run(offset, pairs, k)))(keys), np.float64)  # noqa: E731
     small, large = log_alpha(0.0, True), log_alpha(25.0, True)
     assert np.all(np.isfinite(small)) and np.ptp(small) > 0.01  # real, different transitions
-    assert np.max(np.abs(large - small)) < 1e-4, (large, small)
+    assert np.max(np.abs(large - small)) < 1e-5, (large, small)
     assert np.max(np.abs(log_alpha(25.0, False) - small)) > 2e-3  # what the plain sums make of the same transitions
 
 
