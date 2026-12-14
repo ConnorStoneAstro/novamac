@@ -618,7 +618,8 @@ def plot_fit_state(nm, chain=0, index=-1):
     # Residual histogram (unmasked pixels, normalised by sigma)
     with Timer("evaluate model"):
         model_images = model()
-    residuals = (model.target.flatten("data") - model_images.flatten("data")) * np.sqrt(model.target.flatten("weight"))
+    # the variance the likelihood uses: the plane, or the noise model's at this state (build_likelihood)
+    residuals = (model.target.flatten("data") - model_images.flatten("data")) / np.sqrt(np.asarray(model.pixel_variance_flat()))
     residuals = np.array(residuals[~model.target.flatten("mask")])
     hist, bins = np.histogram(np.clip(residuals, -5, 5), range=(-5, 5), bins=50, density=True)
     plt.bar(bins[:-1], hist, width=bins[1] - bins[0], align="edge", color="k", linewidth=0, label="Residuals")

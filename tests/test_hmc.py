@@ -261,6 +261,61 @@ def test_linear_gibbs_draws_from_the_conditional():
     assert np.allclose(draws.var(0), 1 / post_prec, rtol=0.15)
 
 
+def test_linear_gibbs_noise_model_samples_the_conditional():
+    """With a noise model the variance follows the image, floor + gain x
+    image, so the conditional of a linear coordinate is not Gaussian and the
+    refresh is a Metropolis-Hastings move with a state-dependent proposal.
+    Two images of six pixels: a sky level (identity coordinate, Gaussian
+    prior) and a flux on a profile over a base (log coordinate, flat-in-flux
+    prior). After a few sweeps the chains follow the exact conditionals,
+    worked out on a grid; the Gaussian of fixed weights alone would not (its
+    mean is off by more than the tolerance)."""
+    M = 6
+    profile = jnp.asarray([0.05, 0.2, 0.4, 0.2, 0.1, 0.05])
+    base = 8.0
+    floor, gain = 2.0, 1.5
+    d_sky = np.array([24.1, 13.2, 19.5, 30.3, 15.8, 21.0])
+    d_src = np.array([9.5, 14.0, 22.5, 11.0, 13.5, 6.0])
+    data = jnp.asarray(np.concatenate([d_sky, d_src]), jnp.float32)
+    images = lambda x: jnp.concatenate([x[0] * jnp.ones(M), base + jnp.exp(x[1]) * profile])  # noqa: E731
+    prior_mean, prior_prec = 20.0, 0.02
+    lin = {
+        "idx": np.arange(2), "group": np.arange(2), "image": np.arange(2), "is_log": np.array([False, True]),
+        "prior_mean": np.array([prior_mean, 0.0]), "prior_prec": np.array([prior_prec, 0.0]), "prior_slope": np.array([0.0, 1.0]),
+        "source": np.array([-1, 0]), "pix_image": np.repeat(np.arange(2), M), "n_images": 2,
+    }  # fmt: skip
+    noise = {"floor": np.full(2 * M, floor), "gain": np.full(2 * M, gain), "vmin": np.full(2 * M, 1e-3)}
+    gibbs = make_linear_gibbs_fn(images, data, jnp.ones(2 * M), lambda t: 0.0 * t, lin, noise=noise)
+    C, sweeps = 4000, 12
+    x = jnp.tile(jnp.asarray([15.0, np.log(10.0)], jnp.float32), (C, 1))
+    key = jax.random.key(5)
+    fracs = []
+    for _ in range(sweeps):
+        key, k = jax.random.split(key)
+        x, frac, c_mean, _ = gibbs(jax.random.split(k, C), x, 0.0, jnp.zeros(2 * M), jnp.ones(2))
+        fracs.append(float(np.mean(np.asarray(frac))))
+    assert 0.6 < fracs[-1] < 1.0, fracs  # a good proposal, but not the conditional itself
+
+    def moments(grid, d, img):
+        v = floor + gain * img(grid)  # (grid, pixels)
+        logp = -0.5 * np.sum((d - img(grid)) ** 2 / v + np.log(v), axis=1)
+        return grid, logp
+
+    g, logp = moments(np.linspace(5.0, 40.0, 20001), d_sky, lambda c: c[:, None] * np.ones(M))
+    logp = logp - 0.5 * prior_prec * (g - prior_mean) ** 2
+    p = np.exp(logp - logp.max()); p /= p.sum()  # noqa: E702
+    sky_mean, sky_var = np.sum(p * g), np.sum(p * g**2) - np.sum(p * g) ** 2
+    g, logp = moments(np.linspace(1e-3, 80.0, 40001), d_src, lambda c: base + c[:, None] * np.asarray(profile))
+    p = np.exp(logp - logp.max()); p /= p.sum()  # noqa: E702
+    flux_mean, flux_var = np.sum(p * g), np.sum(p * g**2) - np.sum(p * g) ** 2
+    draws = np.asarray(x, np.float64)
+    sky, flux = draws[:, 0], np.exp(draws[:, 1])
+    assert abs(sky.mean() - sky_mean) < 5 * np.sqrt(sky_var / C) and abs(sky.var() / sky_var - 1) < 0.1, (sky.mean(), sky_mean, sky.var(), sky_var)
+    assert abs(flux.mean() - flux_mean) < 5 * np.sqrt(flux_var / C) and abs(flux.var() / flux_var - 1) < 0.1, (flux.mean(), flux_mean, flux.var(), flux_var)
+    # the proposal's own mean (the weighted least squares of the current weights) is not the conditional's
+    assert abs(float(np.mean(np.asarray(c_mean)[:, 0])) - sky_mean) > 5 * np.sqrt(sky_var / C)
+
+
 def test_fold_into_box_is_an_involution_with_momentum_parity():
     bound = 1.0
     mask = jnp.array([1.0, 1.0, 1.0, 1.0, 0.0])

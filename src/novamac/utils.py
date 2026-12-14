@@ -86,3 +86,37 @@ def get_fluxes(model):
         ),
         axis=0,
     )  # shape (P, N)
+
+
+def fit_noise_model(data, variance, mask=None, n_iter=3, clip=5.0):
+    """
+    The noise model of each image from its variance plane: the straight line
+    variance = floor + gain * data over the usable pixels (least squares with
+    iterated sigma clipping), for data that hold the sky. A pipeline variance
+    plane built from the pixel values (read noise^2 + counts / gain) is this
+    line exactly, pixel by pixel, so the fit returns the read-noise floor and
+    the data units per electron whatever the noise in the pixels.
+
+    data, variance (N, H, W), mask (N, H, W) True for pixels to leave out.
+    Returns (floor (N,), gain (N,), scatter (N,)): scatter is the rms of the
+    kept pixels' variance about the line over their median variance. It is
+    ~0 for a plane built from the pixel values; a plane that follows a smooth
+    or noiseless image instead scatters about the line and its fitted slope
+    is too shallow (the noise of the data is in the abscissa), so give that
+    plane's floor and gain directly.
+    """
+    data, variance = np.asarray(data, dtype=float), np.asarray(variance, dtype=float)
+    N = data.shape[0]
+    floor, gain, scatter = np.zeros(N), np.zeros(N), np.zeros(N)
+    for n in range(N):
+        x, y = data[n].ravel(), variance[n].ravel()
+        keep = np.isfinite(x) & np.isfinite(y) & (y > 0)
+        if mask is not None:
+            keep &= ~np.asarray(mask[n], dtype=bool).ravel()
+        for it in range(n_iter + 1):
+            b, a = np.polyfit(x[keep], y[keep], 1)
+            resid = y - (a + b * x)
+            if it < n_iter:
+                keep &= np.abs(resid) < clip * max(1.4826 * np.median(np.abs(resid[keep])), 1e-12 * np.median(y[keep]))
+        floor[n], gain[n], scatter[n] = a, b, np.sqrt(np.mean(resid[keep] ** 2)) / np.median(y[keep])
+    return floor, gain, scatter

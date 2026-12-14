@@ -130,7 +130,7 @@ from .sampler import (
     write_trace,
     lagging_chains,
 )
-from .utils import Timer, enable_console_logging, log, save_json
+from .utils import Timer, enable_console_logging, fit_noise_model, log, save_json
 
 NATIVE_PRIOR_PIXEL_ARCSEC = (
     0.2  # the Rubin pixel the host priors are trained on, unless the prior's config says otherwise
@@ -299,6 +299,19 @@ class Novamac:
     # conditional of the physical values, before the prior and the positivity
     # constraint) are stored per chunk.
     linear_gibbs = True
+    # Where the likelihood takes the variance of a data pixel from. "plane":
+    # the given weight / variance plane, as fixed weights. "model": the noise
+    # model floor + gain x max(model image, 0) per image
+    # (build_likelihood), for data that hold the sky (the sky model then
+    # carries it: give `sky`, the pipeline's sky estimate, and `sky_err`). A
+    # pipeline variance plane is built from the pixel values, so it is
+    # correlated with each pixel's own noise and biases a fit that uses it as
+    # fixed weights; the model's variance is not. floor (read noise and dark
+    # current) and gain (data units per electron) are the inputs noise_floor
+    # and noise_gain, or are fitted per image from the variance plane against
+    # the data (utils.fit_noise_model). The plane still marks the bad pixels
+    # and serves the setup (initial values, mass, curvature estimates).
+    variance_model = "plane"
     # Blocked HMC: each step is predictor -> HMC on the scene -> HMC on the
     # released non-scene blocks (alignment, PSF, centres, fluxes, sky, scale)
     # with the scene held fixed, with its own step size, leapfrog count and
@@ -554,6 +567,8 @@ class Novamac:
         ps_flux=None,
         sky=None,
         sky_err=None,
+        noise_floor=None,
+        noise_gain=None,
         init_image=None,
         prior_pixel_scale=None,
         scene_pixel_scale=None,
@@ -599,6 +614,11 @@ class Novamac:
                                     under a Gaussian prior centred on `sky`, which defaults to 0 here
                                     (sky-subtracted data) instead of the border median. None: no
                                     prior on the sky
+          noise_floor, noise_gain (N,) or float  the noise model of variance_model="model": variance =
+                                    floor + gain x max(model, 0) per pixel, floor in data units^2 (read
+                                    noise and dark current), gain in data units per electron. None:
+                                    fitted from the variance plane against the data, which must hold
+                                    the sky (see the variance_model setting)
           init_image (Hs, Ws)       initial scene on the scene grid, data units per arcsec^2
                                     (drizzled stack of the templates)
 
@@ -680,6 +700,8 @@ class Novamac:
         self.ps_flux = None if ps_flux is None else np.asarray(ps_flux, dtype=float)
         self.sky = None if sky is None else np.asarray(sky, dtype=float)
         self.sky_err = None if sky_err is None else np.broadcast_to(np.asarray(sky_err, dtype=float), (self.n_images,)).copy()
+        self.noise_floor = None if noise_floor is None else np.broadcast_to(np.asarray(noise_floor, dtype=float), (self.n_images,)).copy()
+        self.noise_gain = None if noise_gain is None else np.broadcast_to(np.asarray(noise_gain, dtype=float), (self.n_images,)).copy()
         self.init_image = None if init_image is None else np.asarray(init_image, dtype=float)
         self.band = str(band)
         self.name = str(name)
@@ -798,6 +820,7 @@ class Novamac:
         self._sky_px = self.sky * area
         scene, info = self._initial_scene(self.crtan)
         self.init_info = info
+        self._prepare_noise_model()
         self.likelihood_args = {
             "data": self.data, "var": None, "weight": self.weight, "mask": self.mask, "band": self.band,
             "is_template": self.is_template, "crpix": self.crpix, "crtan": self.crtan, "crval": self.crval, "CD": self.CD,
@@ -806,8 +829,43 @@ class Novamac:
             "ps_center0": self.ps_center, "ps_flux0": None if self.ps_flux is None else np.clip(np.abs(self.ps_flux), 1e-30, None),
             "sky_I0": self.sky, "pix_scale": self.scene_pixel_scale, "pix_init": scene, "scene_scale0": self.scene_scale0,
             "zp": self.zeropoint, "target_names": self.target_names, "ps_upsample": self.ps_upsample,
+            "noise_floor": self.noise_floor, "noise_gain": self.noise_gain,
         }  # fmt: skip
         return self
+
+    def _prepare_noise_model(self):
+        """variance_model "model": the noise floor and gain per image, fitted
+        from the variance plane against the data where they were not given
+        (utils.fit_noise_model), checked and logged. "plane": none."""
+        if self.variance_model not in ("plane", "model"):
+            raise ValueError(f"variance_model must be 'plane' or 'model', got {self.variance_model!r}")
+        if self.variance_model == "plane":
+            if self.noise_floor is not None or self.noise_gain is not None:
+                raise ValueError("noise_floor / noise_gain are for variance_model='model'")
+            return
+        if (self.noise_floor is None) != (self.noise_gain is None):
+            raise ValueError("give both noise_floor and noise_gain, or neither (they are then fitted from the variance plane)")
+        usable = (self.weight > 0) & ~self.mask
+        level = np.array([np.median(self.data[n][usable[n]]) for n in range(self.n_images)])  # the sky level of the data, per pixel
+        plane = np.array([np.median(1.0 / self.weight[n][usable[n]]) for n in range(self.n_images)])
+        if self.noise_floor is None:
+            variance = 1.0 / np.where(self.weight > 0, self.weight, np.nan)
+            self.noise_floor, self.noise_gain, scatter = fit_noise_model(self.data, variance, ~usable)
+            source = f"fitted from the variance plane against the data (rms scatter about the line {np.median(scatter):.2g} of the variance, max {scatter.max():.2g})"
+            if np.median(scatter) > 1e-3:
+                log("WARNING: the variance plane is not a straight line in the data pixel by pixel, so it was not built from these pixel "
+                    "values (or the data do not hold the sky): the fitted gain is then too shallow. Give noise_floor and noise_gain.")  # fmt: skip
+        else:
+            source = "given"
+        model_var = self.noise_floor + self.noise_gain * np.maximum(level, 0.0)
+        if not (np.all(np.isfinite(self.noise_floor)) and np.all(np.isfinite(self.noise_gain)) and np.all(self.noise_gain > 0) and np.all(model_var > 0)):
+            raise ValueError(f"{self.name}: the noise model is not usable (floor {self.noise_floor}, gain {self.noise_gain}): the gain must be "
+                             "positive and floor + gain x the data's level positive. Do the data hold the sky?")  # fmt: skip
+        log(f"variance from the model: floor + gain x max(model, 0) per image, {source}; gain median {np.median(self.noise_gain):.4g} "
+            f"(data units per electron), floor median {np.median(self.noise_floor):.4g}, i.e. a read noise of "
+            f"{np.median(np.sqrt(np.maximum(self.noise_floor, 0.0)) / self.noise_gain):.3g} electrons; the data's level is "
+            f"{np.median(level / self.noise_gain):.4g} electrons per pixel (median); model variance at that level / the plane's median: "
+            f"{np.median(model_var / plane):.4f}")  # fmt: skip
 
     def _initial_scene(self, crtan):
         """The initial scene stacked with the given image offsets (init_scene.prepare_initial_scene)."""
@@ -1262,6 +1320,7 @@ class Novamac:
                 broaden_fn,
                 lin,
                 denoise=target.denoise,
+                noise=model.meta.noise,
             )
             n_sky, n_flux = int(np.sum(lin["source"] < 0)), int(np.sum(lin["source"] >= 0))
             log(

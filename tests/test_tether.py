@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from novamac.tether import (
+    LevelPacer,
     NovamacTether,
     hmc_transition,
     make_lower_fn,
@@ -232,6 +233,124 @@ def test_tether_run_denoised_guide(prior_dir, synthetic, tmp_path):
     assert np.all(np.isfinite(trace["chunk_loglik"]))
 
 
+def _pacer_blocks(pacer, series, accept=None):
+    """Feed block means (blocks, chains) to a LevelPacer, a chain reading the column of the level it is at:
+    series[level][block of its visit] + its offset. Returns every event."""
+    events = []
+    for _ in range(200):
+        if pacer.done.all():
+            break
+        ll = np.array([series(c, int(pacer.level[c]), len(pacer.hist[c])) for c in range(pacer.n_chains)])
+        events += [(len(events), *e) for e in pacer.update(ll, np.full(pacer.n_chains, 0.7) if accept is None else accept(pacer))]
+    return events
+
+
+def test_level_pacer_rules():
+    rng = np.random.default_rng(1)
+    noise = lambda: rng.normal(0.0, 3.0)  # noqa: E731
+    # healthy chains: a rise that dies out in ~6 blocks at the top level, flat below; every chain goes straight down
+    healthy = lambda c, k, n: -1000.0 + 10.0 * k - (400.0 * np.exp(-n) if k == 0 else 0.0) + noise()  # noqa: E731
+    pacer = LevelPacer(3, 16, max_blocks=(16, 16, 32), window=4, n_sigma=6.0, max_rises=2)
+    events = _pacer_blocks(pacer, healthy)
+    assert pacer.done.all() and not pacer.flagged.any() and not pacer.rises.any()
+    assert all(to == k + 1 or to == 3 for _, _, k, to, _ in events) and len(events) == 16 * 3
+    assert pacer.pool_windows.tolist() == [16, 16, 16] and np.all(np.isfinite(pacer.band)) and np.all(pacer.noise > 0)
+
+    # chain 5 sits 100 low at the second level until it has been up once: it goes up, comes back and passes
+    def one_low(c, k, n):
+        low = c == 5 and k == 1 and pacer.rises[5] == 0
+        return healthy(c, k, n) - (100.0 if low else 0.0)
+
+    pacer = LevelPacer(3, 16, max_blocks=(16, 16, 32))
+    events = _pacer_blocks(pacer, one_low)
+    ups = [e for e in events if e[3] < e[2]]
+    assert [(e[1], e[2], e[3]) for e in ups] == [(5, 1, 0)] and "sigma of the band" in ups[0][4]
+    assert pacer.done.all() and pacer.rises.tolist() == [0] * 5 + [1] + [0] * 10 and not pacer.flagged.any()
+
+    # a chain that stays low is let through after max_rises rises, and one that is low at the TOP level at once
+    always_low = lambda c, k, n: healthy(c, k, n) - (100.0 if (c == 5 and k == 1) or c == 9 else 0.0)  # noqa: E731
+    pacer = LevelPacer(3, 16, max_blocks=(16, 16, 32), max_rises=2)
+    events = _pacer_blocks(pacer, always_low)
+    assert pacer.done.all() and pacer.rises[5] == 2 and pacer.flagged[5] and pacer.flagged[9] and pacer.flagged.sum() == 2
+    assert any("LET THROUGH" in e[4] and "top level" in e[4] for e in events if e[1] == 9)
+    assert np.sum(pacer.rises) == 2 + pacer.rises[9] and pacer.rises[9] <= 2
+
+    # a frozen chain (no acceptance) goes up without waiting to be judged; at the top level it cannot
+    pacer = LevelPacer(3, 16, max_blocks=(16, 16, 32))
+    frozen = lambda p: np.where((np.arange(16) == 2) & (p.level == 1) & (p.rises == 0), 0.0, 0.7)  # noqa: E731
+    events = _pacer_blocks(pacer, healthy, frozen)
+    assert [(e[1], e[2], e[3]) for e in events if e[3] < e[2]] == [(2, 1, 0)] and "frozen" in [e for e in events if e[3] < e[2]][0][4]
+
+    # a chain that never stops rising leaves when its visit is as long as the level allows; the first to settle wait for half the chains
+    pacer = LevelPacer(2, 4, max_blocks=(6, 6), window=4)
+    climbing = lambda c, k, n: -1000.0 + (50.0 * n if c == 3 else 0.0) + noise()  # noqa: E731
+    events = _pacer_blocks(pacer, climbing)
+    assert pacer.done.all() and pacer.quorum == 2 and not pacer.flagged.any()
+    assert all("after 6 blocks" in e[4] for e in events if e[1] == 3) and all("after 6 blocks" not in e[4] for e in events if e[1] != 3)
+    # most chains fail the band at the top level and are let through (5 settle first and set it, the others sit 100 lower): the last
+    # ones are judged like the rest, they do not wait for a band that needs more chains inside it than are left
+    pacer = LevelPacer(2, 16, max_blocks=(40, 8), window=4)
+    late = lambda c: 0 if c < 8 else 6 * (1 + (c - 8) // 3)  # noqa: E731  (chains 8.. stop climbing three at a time, the last two alone)
+    split = lambda c, k, n: -1000.0 - (100.0 if c >= 5 and k == 0 else 0.0) + (50.0 * min(n - late(c), 0) if k == 0 else 0.0) + noise()  # noqa: E731
+    events = _pacer_blocks(pacer, split)
+    assert pacer.done.all() and pacer.flagged[5:].all() and not pacer.flagged[:5].any()
+    assert pacer.pool_windows[0] == 5 and pacer.judged.tolist() == [16, 16] and max(e[0] for e in events) < 200
+    with pytest.raises(ValueError):
+        LevelPacer(2, 4, max_blocks=0)
+
+
+def test_tether_run_self_paced(prior_dir, synthetic, tmp_path):
+    """Self-paced levels end to end: the chains change level one by one, the unused part of the schedule is cut out of
+    the trace and the hold follows. With a band no chain can be inside (n_sigma < 0) every chain is sent up and comes
+    down again, let through after its rises."""
+    inputs, _ = synthetic
+    fast = {**TETHER_FAST, "num_chains": 4, "tether_guide": "denoised", "tether_soften": 0.0, "tether_cycles": 48, "tether_pace": True,
+            "tether_pace_blocks": 2, "tether_hold_start": "z", "tether_rho_end": 0.05}  # fmt: skip
+    for name, extra in (("pace", {}), ("rise", {"tether_pace_sigma": -50.0, "tether_pace_rises": 1}), ("prior", {"tether_start": "prior", "tether_start_steps": 8, "tether_start_mass_every": 16, "max_abs_log_scene": 3.0}),
+                        ("soft", {"tether_soften": 1.0}), ("jointshift", {"tether_soften": 1.0, "tether_move": "joint", "tether_mean_shift": "excess", "tether_shift_samples": 2, "tether_shift_sigmas": 3}),
+                        ("priorsoft", {"tether_start": "prior", "tether_start_steps": 8, "tether_start_mass_every": 16,
+                                                                         "max_abs_log_scene": 3.0, "tether_soften": 1.0})):  # the test prior is untrained: its draws are kept in a small box
+        nm = NovamacTether(prior=prior_dir, out_dir=tmp_path, name=name, **inputs, **{**fast, **extra})
+        trace = nm.sample()
+        tether, total = int(trace["anneal_steps"]), int(trace["steps_done"])
+        assert tether % 8 == 0 and 3 * 2 * 8 <= tether <= 3 * 48 and total == tether + 16 and int(trace["draws_from_step"]) == tether + 8
+        assert nm.phase_of(tether) == "tether" and nm.phase_of(tether + 1) == "hold"
+        n_chunks = tether // 8 + 2
+        for k in ("chunk_loglik", "chunk_level", "step_size", "chunk_t", "chunk_step", "cond_mean"):
+            assert len(trace[k]) == n_chunks, k
+        for k in ("t", "loglik", "logdensity", "accept_prob_z"):
+            assert len(trace[k]) == total and np.all(np.isfinite(trace[k][:tether])), k
+        assert np.all(trace["t"][tether:] == 0) and np.all(np.isnan(trace["logtie"][tether:])) and np.all(np.isfinite(trace["chunk_loglik"]))
+        levels = np.asarray(trace["chunk_level"])
+        assert np.all(levels[: tether // 8] >= 0) and np.all(levels[tether // 8 :] == -1) and levels[0].tolist() == [0] * 4
+        frm, to, chain = (np.asarray(trace[k]) for k in ("pace_from", "pace_to", "pace_chain"))
+        assert np.all(np.abs(np.minimum(to, 3) - frm) <= 2) and set(chain) == {0, 1, 2, 3}
+        assert list(trace["plateau_step"]) == sorted(trace["plateau_step"]) and int(np.sum(trace["plateau_steps"])) == tether
+        if name == "rise":
+            assert np.sum(to < frm) >= 1 and any("LET THROUGH" in r for r in trace["pace_reason"])
+        else:
+            assert not np.any(to < frm)  # no rises unless asked for
+        # the end check: every chain is given its distance below the others; with a band no chain can be inside, all but the best are marked
+        assert trace["chain_low_sigma"].shape == (4,) and np.array_equal(trace["chain_clipped"], trace["chain_low_sigma"] < -float(nm.tether_pace_sigma))
+        assert trace["pace_let_through"].shape == (4,) and (name != "rise" or trace["pace_let_through"].all())
+        if name.startswith("prior"):  # every chain its own scene at the start, and nothing but the scene moves during the first level
+            start = np.asarray(np.load(nm.files.path("tether_z.npz"))["z"][0])
+            assert np.all(np.isfinite(start)) and np.all(start.reshape(4, -1).std(axis=1) > 0) and not np.allclose(start[0], start[1])
+            first_down = int(np.min(np.asarray(trace["pace_step"])[to > frm]))
+            rel = np.asarray(trace["block_release_step"])
+            assert np.all(rel[rel >= 0] >= first_down) and np.any(rel == first_down)  # -1: a block that is never released
+            assert np.all(np.isnan(trace["step_size_nuis"][: first_down // 8]))
+        saved = nm.files.load_trace()
+        zfile = np.load(nm.files.path("tether_z.npz"))
+        assert zfile["saved_level"].shape == (len(zfile["z"]), 4) and np.all(np.isfinite(zfile["z"]))
+        assert np.load(nm.files.tweedie)["scene_hat"].shape[0] == len(saved["saved_step"]) and np.all(np.asarray(saved["saved_step"])[1:] % 8 == 0)
+        nm.plot_progress()
+    with pytest.raises(ValueError, match="tether_start"):
+        NovamacTether(prior=prior_dir, out_dir=tmp_path, name="bad", **inputs, **{**TETHER_FAST, "tether_start": "noise"}).sample()
+    with pytest.raises(ValueError, match="needs tether_pace"):
+        NovamacTether(prior=prior_dir, out_dir=tmp_path, name="bad", **inputs, **{**TETHER_FAST, "tether_start": "prior"}).sample()
+
+
 def test_tether_run_end_to_end(prior_dir, synthetic, tmp_path):
     inputs, _ = synthetic
     nm = NovamacTether(prior=prior_dir, out_dir=tmp_path, name="tether", **inputs, **TETHER_FAST)
@@ -253,3 +372,49 @@ def test_tether_run_end_to_end(prior_dir, synthetic, tmp_path):
     assert np.load(nm.files.tweedie)["scene_hat"].shape[0] == len(saved["saved_step"])
     nm.plot_progress()
     assert nm.likelihood_fluxes()["mean"].shape == (1, nm.n_images)
+
+
+def test_tether_run_model_variance(prior_dir, synthetic, tmp_path):
+    """variance_model "model": data that hold the sky, with a variance plane
+    built from the pixel values. The noise model is fitted from the plane
+    exactly, the likelihood is the Gaussian with the model's variance and its
+    log-variance term, and a run goes through with the linear refresh in its
+    Metropolis-Hastings form."""
+    import caskade as ck
+    from novamac._backend import DTYPE
+    from novamac.hmc import make_log_parts
+
+    inputs, truth = synthetic
+    N = inputs["data"].shape[0]
+    area = abs(np.linalg.det(inputs["CD"][0]))
+    sky_sb = np.linspace(400.0, 600.0, N)  # the pipeline's sky estimate, per arcsec^2
+    gain = np.linspace(0.8, 1.2, N) * truth["noise"] ** 2 / (2 * sky_sb * area)
+    floor = np.full(N, truth["noise"] ** 2 / 2)  # floor + gain x sky is the noise the data were drawn with
+    data = inputs["data"] + (sky_sb * area)[:, None, None]
+    variance = floor[:, None, None] + gain[:, None, None] * data
+    kw = {**{k: v for k, v in inputs.items() if k not in ("data", "weight")}, **TETHER_FAST}
+    nm = NovamacTether(prior=prior_dir, out_dir=tmp_path, name="noise", data=data, variance=variance, sky=sky_sb, sky_err=0.01 * sky_sb,
+                       variance_model="model", **kw)  # fmt: skip
+    model = nm.build_model()
+    assert np.allclose(nm.noise_floor, floor, rtol=1e-6) and np.allclose(nm.noise_gain, gain, rtol=1e-6)
+    with ck.ValidContext(model):
+        x0, group1 = model.get_values()
+    log_lik, _, images = make_log_parts(model, jnp.asarray(group1, DTYPE))
+    x = jnp.asarray(x0, DTYPE)
+    img = np.asarray(images(x), np.float64)
+    v = np.repeat(floor, img.size // N) + np.repeat(gain, img.size // N) * np.maximum(img, 0)
+    keep = ~inputs["mask"].ravel()
+    for extra in (0.0, 3.0):
+        expect = -0.5 * np.sum(((data.ravel() - img) ** 2 / (v + extra) + np.log((v + extra) / variance.ravel()))[keep])
+        assert float(log_lik(x, jnp.asarray(extra, DTYPE))) == pytest.approx(expect, rel=2e-4, abs=0.05)
+    np.testing.assert_allclose(np.asarray(model.pixel_variance_flat()), v, rtol=1e-5)
+    assert np.all(np.isfinite(np.asarray(jax.grad(log_lik)(x, jnp.zeros((), DTYPE)))))
+    # the plane likelihood is the default and takes no noise model
+    with pytest.raises(ValueError):
+        NovamacTether(prior=prior_dir, out_dir=tmp_path, name="bad", data=data, variance=variance, noise_floor=floor, noise_gain=gain, **kw).build_model()
+    trace = nm.sample()
+    for k in ("logdensity", "loglik", "accept_prob", "chunk_loglik", "cond_mean", "gibbs_accept"):
+        assert np.all(np.isfinite(trace[k])), k
+    assert np.mean(trace["gibbs_accept"][-1]) > 0.5
+    assert nm.likelihood_fluxes()["mean"].shape == (1, nm.n_images)
+    nm.plot_fit_state()

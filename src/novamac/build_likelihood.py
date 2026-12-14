@@ -36,6 +36,8 @@ def build_likelihood(
     print_graph: bool = False,
     target_names: list = None,
     ps_upsample: int = None,  # ()
+    noise_floor: np.ndarray = None,  # (N,)
+    noise_gain: np.ndarray = None,  # (N,)
 ):
     """
     Shape legend:
@@ -89,6 +91,15 @@ def build_likelihood(
       peak: at 3x the rendered source is 0.3 to 1.5% of its peak pixel below the Moffat (more in good seeing) and a fit
       with the exact PSF returns 0.1 to 0.6% less flux; at 9x that is 0.02 to 0.06%, at 15x 0.01 to 0.02%. A larger
       value costs (ps_upsample / psf_upsample)^2 more interpolations per point source and leaves the scene's render as it is.
+    - noise_floor, noise_gain: The noise model per image (N,), both or neither. When given, the likelihood computes
+      the variance of a pixel from the model instead of reading it from `var` / `weight`:
+      variance = noise_floor + noise_gain * max(model, 0), with the model the whole rendered image (scene, point
+      sources and sky), so the data must hold the sky (not sky-subtracted). noise_floor is the variance that does not
+      come from photons in the pixel (read noise, dark current), in data units squared; noise_gain is the variance
+      per data unit of flux (the data units of one electron). A variance plane built from the pixel values is
+      correlated with the pixel's own noise, which biases a fit that uses it as fixed weights; the model's variance
+      is not. `var` / `weight` then only mark the bad pixels, set the reference of the log-variance term and serve
+      the setup estimates (initial values, mass).
 
     Returns:
     - model: The full constructed AstroPhot model
@@ -302,6 +313,28 @@ def build_likelihood(
     model.meta.sky_I0 = sky_I0
     model.meta.scene_scale0 = scene_scale0
 
+    # The noise model (variance from the model image): per-pixel constants in the order the data are flattened.
+    # "ref" is the given variance plane, the reference of the log-variance term (a constant, so the log likelihood
+    # stays near -(number of pixels) / 2 at a good fit, as with a fixed plane); "vmin" keeps the variance positive
+    # wherever the model goes (0.1% of the plane).
+    if (noise_floor is None) != (noise_gain is None):
+        raise ValueError("give both noise_floor and noise_gain, or neither")
+    noise = None
+    if noise_floor is not None:
+        noise_floor = np.broadcast_to(np.asarray(noise_floor, dtype=float), (N,))
+        noise_gain = np.broadcast_to(np.asarray(noise_gain, dtype=float), (N,))
+        if not (np.all(np.isfinite(noise_floor)) and np.all(np.isfinite(noise_gain)) and np.all(noise_gain > 0)):
+            raise ValueError("noise_floor must be finite and noise_gain finite and positive")
+        n_pix = int(np.prod(np.shape(data[0])))
+        bad = np.asarray(mask, dtype=bool).reshape(N, -1) | ~np.isfinite(var).reshape(N, -1) | (np.asarray(var).reshape(N, -1) <= 0)
+        ref = np.where(bad, 1.0, np.asarray(var, dtype=float).reshape(N, -1)).ravel()
+        noise = {"floor": np.repeat(noise_floor, n_pix), "gain": np.repeat(noise_gain, n_pix), "ref": ref, "vmin": 1e-3 * ref}
+    model.meta.noise = noise
+    model.meta.noise_floor = noise_floor
+    model.meta.noise_gain = noise_gain
+    if noise is not None:
+        noise_dev = {k: jnp.asarray(v, dtype=jnp.asarray(model.target.flatten("data")).dtype) for k, v in noise.items()}
+
     @ap.param.forward
     def log_likelihood(self, extra_var=0.0):
         """
@@ -312,18 +345,39 @@ def build_likelihood(
         or an array matching the flattened data, and is how an annealing
         scheme broadens the likelihood (e.g. sigma_t^2 * diag(J J^T) for a
         diffusion prior at noise level sigma_t).
+
+        With a noise model (noise_floor, noise_gain) the variance is
+        floor + gain * max(model, 0) + extra_var and the Gaussian's
+        normalisation, which now depends on the model, is part of the result:
+        -1/2 sum((data - model)^2 / variance + ln(variance / plane)).
         """
         model = self().flatten("data")
         data = self.target[self.window]
-        variance = data.flatten("variance") + extra_var
         mask = data.flatten("mask")
+        if noise is None:
+            variance = data.flatten("variance") + extra_var
+            data = data.flatten("data")
+            # where() rather than multiplying by ~mask so that masked pixels with
+            # zero or infinite variance cannot inject nan
+            chi2 = ap.backend.where(mask, 0.0, (data - model) ** 2 / variance)
+            return -0.5 * ap.backend.sum(chi2)
         data = data.flatten("data")
-        # where() rather than multiplying by ~mask so that masked pixels with
-        # zero or infinite variance cannot inject nan
-        chi2 = ap.backend.where(mask, 0.0, (data - model) ** 2 / variance)
-        return -0.5 * ap.backend.sum(chi2)
+        variance = jnp.maximum(noise_dev["floor"] + noise_dev["gain"] * jnp.maximum(model, 0.0), noise_dev["vmin"]) + extra_var
+        terms = (data - model) ** 2 / variance + jnp.log(variance / noise_dev["ref"])
+        return -0.5 * ap.backend.sum(ap.backend.where(mask, 0.0, terms))
 
     model.log_likelihood = types.MethodType(log_likelihood, model)
+
+    @ap.param.forward
+    def pixel_variance_flat(self):
+        """The variance of every data pixel under the likelihood at the
+        current parameters, flattened like the data: the given plane, or the
+        noise model's floor + gain * max(model, 0)."""
+        if noise is None:
+            return self.target[self.window].flatten("variance")
+        return jnp.maximum(noise_dev["floor"] + noise_dev["gain"] * jnp.maximum(self().flatten("data"), 0.0), noise_dev["vmin"])
+
+    model.pixel_variance_flat = types.MethodType(pixel_variance_flat, model)
 
     @ap.param.forward
     def model_image_flat(self):

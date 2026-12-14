@@ -1034,7 +1034,7 @@ def release_inverse_mass(curvature, fallback):
 
 # Exact refresh of the linear parameters (sky levels, point source fluxes)
 #####################################################################
-def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, extra_jitter=1e-6):
+def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, extra_jitter=1e-6, per_chain_jj=False, noise=None):
     """
     Build the jitted, chain-vmapped Gibbs-type refresh of the coordinates
     that enter the model image linearly in their physical value: the per-image
@@ -1088,8 +1088,24 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
     (the conditional of the physical values given the rest of the state
     under the likelihood and the sky prior, before the flux prior and the
     positivity constraint), not posterior moments. `denoise(x, t)` (Target.denoise) gives the scene the likelihood
-    sees; the base image and the columns are rendered there.
+    sees; the base image and the columns are rendered there. per_chain_jj:
+    jj carries the chain axis (chains, data), for chains that read the data
+    with different variances (tether_pt).
+
+    `noise` (build_likelihood's model.meta.noise: flattened "floor", "gain"
+    and "vmin") is the noise model of a likelihood whose variance follows
+    the model image, floor + gain * max(image, 0). The image depends on c,
+    so the conditional is no longer Gaussian: the proposal is the Gaussian
+    above with the weights of the current state, and the acceptance carries
+    everything explicitly, per image: the likelihood ratio with each state's
+    own variances (and the ln variance term), the prior ratio (the sky's
+    Gaussian prior included), the Jacobian, and the ratio of the reverse
+    proposal (built with the weights of the proposed state) to the forward
+    one. `weight` then only marks the usable pixels.
     """
+    if noise is not None:
+        n_floor, n_gain, n_vmin = (jnp.asarray(noise[k], data.dtype) for k in ("floor", "gain", "vmin"))
+        valid = (weight > 0).astype(data.dtype)
     lin_idx = jnp.asarray(lin["idx"])
     lin_group = np.asarray(lin["group"])
     lin_image = jnp.asarray(lin["image"])
@@ -1115,6 +1131,69 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
         same_image = (pix_image[None, :] == lin_image[:, None]).astype(x_hat.dtype)
         phi = J[group_of] * same_image / dcdx[:, None]
         return phi, c
+
+    def solve(phi_a, w, r, c, active):
+        """The Gaussian of the linear coordinates under the weights w: the Cholesky factor of its precision, its
+        mean and the ridge (see the docstring)."""
+        pw = phi_a * w[None, :]
+        A = pw @ phi_a.T
+        support = jnp.diagonal(A)
+        jitter = active * jnp.where(support > 0, extra_jitter * support, 1.0)
+        conj = jnp.where(lin_is_log, 0.0, prior_prec) * active
+        A = A + jnp.diag(1.0 - active + jitter + conj)
+        b = pw @ r + (1.0 - active) * c + conj * prior_mean
+        L = jnp.linalg.cholesky(A)
+        return L, jax.scipy.linalg.cho_solve((L, True), b)
+
+    def single_noise(key, x, t, jj, active):
+        """The refresh under the noise model: a Metropolis-Hastings move per image whose proposal depends on the
+        current state through the weights."""
+        key_z, key_u = jax.random.split(key)
+        x_hat = jax.lax.stop_gradient(denoise(x, t)) if denoise is not None else x
+        phi, c = columns(x_hat)
+        extra = broaden_fn(t) * jj
+        phi_a = phi * active[:, None]
+        img = images(x_hat)
+        r = data - img + phi_a.T @ c  # data minus the base image
+        var = jnp.maximum(n_floor + n_gain * jnp.maximum(img, 0.0), n_vmin) + extra
+        L, c_mean = solve(phi_a, valid / var, r, c, active)
+        c_cov = jax.scipy.linalg.cho_solve((L, True), jnp.eye(K, dtype=x.dtype))
+        z = jax.random.normal(key_z, (K,), x.dtype) * active
+        c_new = c_mean + jax.scipy.linalg.solve_triangular(L, z, trans=1, lower=True)
+        x_lin = x[lin_idx]
+        x_lin_new = jnp.where(lin_is_log, jnp.log(jnp.where(c_new > 0, c_new, 1.0)), c_new)
+        x_lin_new = jnp.where(active > 0, x_lin_new, x_lin)
+        # the proposed state's image, variances and its own Gaussian (the reverse proposal)
+        img_new = img + phi_a.T @ (c_new - c)
+        var_new = jnp.maximum(n_floor + n_gain * jnp.maximum(img_new, 0.0), n_vmin) + extra
+        L_new, c_mean_new = solve(phi_a, valid / var_new, r, c_new, active)
+        # likelihood ratio per image, pixel by pixel before the sum (float32)
+        d_lik = -0.5 * valid * ((data - img_new) ** 2 / var_new - (data - img) ** 2 / var + jnp.log(var_new / var))
+        log_alpha = jax.ops.segment_sum(d_lik, pix_image, n_images)
+        # proposal ratio ln q(c | c') - ln q(c' | c): each precision is block diagonal across images, so the
+        # quadratic form (d_k (A d)_k summed over an image's coordinates) and the log determinant (ln L_kk summed
+        # over them: a Cholesky factor has no fill between unconnected blocks) both split per image
+        fwd, rev = c_new - c_mean, c - c_mean_new
+        A_fwd, A_rev = L @ (L.T @ fwd), L_new @ (L_new.T @ rev)
+        per_coord = (
+            -0.5 * rev * A_rev + jnp.log(jnp.diagonal(L_new))
+            + 0.5 * fwd * A_fwd - jnp.log(jnp.diagonal(L))
+            # priors: Gaussian on the unconstrained coordinate (a sky level's is on its physical value, the same thing) and the flux slope
+            - 0.5 * prior_prec * ((x_lin_new - prior_mean) ** 2 - (x_lin - prior_mean) ** 2)
+            + prior_slope * (x_lin_new - x_lin)
+            + jnp.where(lin_is_log & (active > 0), x_lin - x_lin_new, 0.0)  # Jacobian of c = exp(x)
+        )  # fmt: skip
+        per_coord = jnp.where(active > 0, per_coord, 0.0)
+        bad = (active > 0) & ((lin_is_log & (c_new <= 0)) | ~jnp.isfinite(c_new) | ~jnp.isfinite(per_coord))
+        log_alpha = log_alpha + jax.ops.segment_sum(jnp.where(bad, 0.0, per_coord), lin_image, n_images)
+        n_bad = jax.ops.segment_sum(bad.astype(x.dtype), lin_image, n_images)
+        n_active = jax.ops.segment_sum(active, lin_image, n_images)
+        log_alpha = jnp.where((n_bad > 0) | ~jnp.isfinite(log_alpha), -jnp.inf, log_alpha)
+        u = jax.random.uniform(key_u, (n_images,), dtype=x.dtype)
+        accept_image = (jnp.log(u) < log_alpha) & (n_active > 0)
+        x_out = x.at[lin_idx].set(jnp.where(accept_image[lin_image], x_lin_new, x_lin))
+        frac = jnp.sum(accept_image) / jnp.maximum(jnp.sum(n_active > 0), 1.0)
+        return x_out, frac, c_mean, c_cov
 
     def single(key, x, t, jj, active):
         key_z, key_u = jax.random.split(key)
@@ -1165,4 +1244,4 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
         frac = jnp.sum(accept_image) / jnp.maximum(jnp.sum(n_active > 0), 1.0)
         return x_out, frac, c_mean, c_cov
 
-    return jax.jit(jax.vmap(single, in_axes=(0, 0, None, None, None)))
+    return jax.jit(jax.vmap(single if noise is None else single_noise, in_axes=(0, 0, None, 0 if per_chain_jj else None, None)))
