@@ -33,7 +33,7 @@ import numpy as np
 from . import _backend
 from ._backend import DTYPE
 from .build_prior import training_floor
-from .hmc import make_log_parts, make_target
+from .hmc import make_log_parts, make_sigma_fn, make_target, sampler_sde
 from .products import load_chain_state, num_saved_states, read_scene_history
 from .sampler import calibrate_prior_offset
 from .tether import hmc_transition
@@ -113,9 +113,10 @@ def diagnose_stall(nm, n_last=4):
     is itself well behaved.
 
     The transitions of parts 3 and 4 are the sampler's own HMC transition
-    (tether.hmc_transition) on that posterior, with the trace's inverse mass,
-    the step sizes of the last chunk and the run's numbers of leapfrog steps,
-    the scene and the non-scene coordinates moved separately as in the hold.
+    (tether.hmc_transition) on that posterior, with the hold's inverse mass
+    (the trace's inv_mass0 plus mass_sigma_fraction x sigma_min^2 on the
+    scene), the step sizes of the last chunk and the run's numbers of
+    leapfrog steps, the scene and the non-scene coordinates moved separately as in the hold.
     They leave out the hold's reflecting walls, so a chain pressed against a
     wall is not reproduced. A coordinate the sampler keeps fixed inside a
     free block has no force (that is why it is fixed) and adds nothing to
@@ -206,7 +207,10 @@ def diagnose_stall(nm, n_last=4):
 
     # 3. single transitions from the last states over a step-size scan
     settings = json.loads(str(trace["settings"]))  # the run's own, whatever nm was built with
-    im0 = jnp.asarray(inv_mass0, DTYPE)
+    # the hold's inverse mass: the trace's, plus mass_sigma_fraction x sigma_min^2 on the scene coordinates
+    inv_mass_hold = inv_mass0.copy()
+    inv_mass_hold[np.asarray(blocks["scene"], dtype=int)] += float(settings["mass_sigma_fraction"]) * float(make_sigma_fn(sampler_sde(model))(0.0)) ** 2
+    im0 = jnp.asarray(inv_mass_hold, DTYPE)
     n_tries, key, transitions = 4, jax.random.key(0), {}
 
     def log_alpha(n_leap, eps, active):

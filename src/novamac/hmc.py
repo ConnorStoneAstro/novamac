@@ -667,7 +667,7 @@ def settled_step_size(step_sizes, acceptances, current, target=0.65, tol=0.05):
 
 # Exact refresh of the linear parameters (sky levels, point source fluxes)
 #####################################################################
-def make_linear_gibbs_fn(images, data, weight, lin, extra_jitter=1e-6, noise=None):
+def make_linear_gibbs_fn(images, data, weight, lin, extra_jitter=1e-6, noise=None, quad_nodes=7):
     """
     Build the jitted, chain-vmapped linear refresh: a Gibbs-type move of the
     coordinates that enter the model image linearly in their physical value,
@@ -726,10 +726,11 @@ def make_linear_gibbs_fn(images, data, weight, lin, extra_jitter=1e-6, noise=Non
     coordinate (a sky level) is conjugate and is part of the proposal; one
     on a log coordinate enters the acceptance ratio.
 
-    c_mean and c_cov are the mean and covariance of that Gaussian proposal
-    (the conditional of the physical values given the rest of the state
-    under the likelihood and the sky prior, before the flux prior and the
-    positivity constraint), not posterior moments.
+    c_mean and c_cov are the mean and covariance of the conditional of the
+    physical values given the rest of the state under the likelihood and
+    the sky prior, before the flux prior and the positivity constraint (not
+    posterior moments). With a fixed variance plane that conditional is the
+    Gaussian proposal itself.
 
     `noise` (build_likelihood's model.meta.noise: flattened "floor", "gain"
     and "vmin") is the noise model of a likelihood whose variance follows
@@ -741,10 +742,27 @@ def make_linear_gibbs_fn(images, data, weight, lin, extra_jitter=1e-6, noise=Non
     Gaussian prior included), the Jacobian, and the ratio of the reverse
     proposal (built with the weights of the proposed state) to the forward
     one. `weight` then only marks the usable pixels.
+
+    The proposal's mean and covariance are then not the conditional's: its
+    weights are those of the state the chain happens to be in, and the
+    conditional is skewed. c_mean and c_cov are the conditional's own,
+    integrated by Gauss-Hermite quadrature about the proposal: `quad_nodes`
+    nodes along each of an image's linear coordinates in the proposal's
+    whitened frame (a tensor grid over the groups, quad_nodes^groups
+    evaluations of the conditional likelihood, which needs no new render:
+    the image is linear in these coordinates), each weighted by the ratio of
+    the conditional to the proposal there.
     """
     if noise is not None:
         n_floor, n_gain, n_vmin = (jnp.asarray(noise[k], data.dtype) for k in ("floor", "gain", "vmin"))
         valid = (weight > 0).astype(data.dtype)
+        # Gauss-Hermite nodes for the conditional's moments: a tensor grid over the groups (an image has at most
+        # one coordinate of each group), with the log weights of the standard normal
+        gh_z, gh_w = np.polynomial.hermite_e.hermegauss(int(quad_nodes))
+        n_g = int(np.asarray(lin["group"]).max()) + 1
+        pick = np.stack(np.meshgrid(*[np.arange(len(gh_z))] * n_g, indexing="ij"), axis=-1).reshape(-1, n_g)
+        quad_z = jnp.asarray(gh_z[pick], data.dtype)  # (Q, G)
+        quad_logw = jnp.asarray(np.log(gh_w / gh_w.sum())[pick], data.dtype)  # (Q, G)
     lin_idx = jnp.asarray(lin["idx"])
     lin_group = np.asarray(lin["group"])
     lin_image = jnp.asarray(lin["image"])
@@ -784,6 +802,40 @@ def make_linear_gibbs_fn(images, data, weight, lin, extra_jitter=1e-6, noise=Non
         L = jnp.linalg.cholesky(A)
         return L, jax.scipy.linalg.cho_solve((L, True), b)
 
+    def conditional_moments(phi_a, img, var, extra_var, L, c_mean, c_cov, c, active):
+        """Mean and covariance of the conditional of the linear coordinates under the noise model (likelihood and
+        the sky's Gaussian prior), by quadrature about the Gaussian proposal N(c_mean, (L L^T)^-1) built at the
+        state with image `img` and variances `var`. Per image: the proposal's precision is block diagonal across
+        images and its Cholesky factor has no fill between them, so a node z of the whitened frame moves each
+        image's coordinates by that image's z alone."""
+        conj = jnp.where(lin_is_log, 0.0, prior_prec) * active
+        img_0 = img + phi_a.T @ (c_mean - c)  # the proposal's centre: every node is compared with it pixel by pixel (float32)
+        var_0 = jnp.maximum(n_floor + n_gain * jnp.maximum(img_0, 0.0), n_vmin) + extra_var
+
+        def node(zg):
+            zk = zg[group_of] * active
+            dc = jax.scipy.linalg.solve_triangular(L, zk, trans=1, lower=True)
+            img_j = img_0 + phi_a.T @ dc
+            var_j = jnp.maximum(n_floor + n_gain * jnp.maximum(img_j, 0.0), n_vmin) + extra_var
+            d_lik = -0.5 * valid * ((data - img_j) ** 2 / var_j - (data - img_0) ** 2 / var_0 + jnp.log(var_j / var_0))
+            d_prior = -0.5 * conj * ((c_mean + dc - prior_mean) ** 2 - (c_mean - prior_mean) ** 2)
+            # ln(conditional / proposal) per image, up to a constant: the proposal is exp(-|z|^2 / 2) in this frame
+            return dc, jax.ops.segment_sum(d_lik, pix_image, n_images) + jax.ops.segment_sum(d_prior + 0.5 * zk**2, lin_image, n_images)
+
+        dc, log_ratio = jax.vmap(node)(quad_z)  # (Q, K), (Q, n_images)
+        log_w = jnp.sum(quad_logw, axis=1)[:, None] + log_ratio
+        w = jnp.exp(log_w - jnp.max(log_w, axis=0, keepdims=True))
+        w = (w / jnp.sum(w, axis=0, keepdims=True))[:, lin_image]  # (Q, K): the weights of each coordinate's image
+        shift = jnp.sum(w * dc, axis=0)
+        dev = dc - shift[None, :]
+        same_image = lin_image[:, None] == lin_image[None, :]
+        cov = jnp.where(same_image, (w * dev).T @ dev, 0.0)
+        # a frozen coordinate, or one without support in the data, keeps the proposal's (placeholder) entries
+        support = jnp.sum(phi_a**2 * (valid / var)[None, :], axis=1)
+        ok = (active > 0) & (support > 0) & jnp.isfinite(shift)
+        both = ok[:, None] & ok[None, :] & jnp.all(jnp.isfinite(cov))
+        return jnp.where(ok, c_mean + shift, c_mean), jnp.where(both, cov, c_cov)
+
     def single_noise(key, x, extra_var, active):
         """The refresh under the noise model: a Metropolis-Hastings move per image whose proposal depends on the
         current state through the weights."""
@@ -797,6 +849,7 @@ def make_linear_gibbs_fn(images, data, weight, lin, extra_jitter=1e-6, noise=Non
         c_cov = jax.scipy.linalg.cho_solve((L, True), jnp.eye(K, dtype=x.dtype))
         z = jax.random.normal(key_z, (K,), x.dtype) * active
         c_new = c_mean + jax.scipy.linalg.solve_triangular(L, z, trans=1, lower=True)
+        q_mean, q_cov = conditional_moments(phi_a, img, var, extra_var, L, c_mean, c_cov, c, active)
         x_lin = x[lin_idx]
         x_lin_new = jnp.where(lin_is_log, jnp.log(jnp.where(c_new > 0, c_new, 1.0)), c_new)
         x_lin_new = jnp.where(active > 0, x_lin_new, x_lin)
@@ -830,7 +883,7 @@ def make_linear_gibbs_fn(images, data, weight, lin, extra_jitter=1e-6, noise=Non
         accept_image = (jnp.log(u) < log_alpha) & (n_active > 0)
         x_out = x.at[lin_idx].set(jnp.where(accept_image[lin_image], x_lin_new, x_lin))
         frac = jnp.sum(accept_image) / jnp.maximum(jnp.sum(n_active > 0), 1.0)
-        return x_out, frac, c_mean, c_cov
+        return x_out, frac, q_mean, q_cov
 
     def single(key, x, extra_var, active):
         """The refresh with a fixed variance plane: an independence proposal from the Gaussian conditional."""

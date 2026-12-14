@@ -98,8 +98,9 @@ Per chunk (chunks,) or (chunks, chains):
   gibbs_accept, cond_mean, cond_cov
                   the linear refresh of the sky levels and point-source
                   fluxes: the fraction of images whose refresh was accepted,
-                  and the likelihood's conditional Gaussian of the refreshed
-                  coordinates given the rest of the state
+                  and the mean and covariance of the likelihood's
+                  conditional of the refreshed coordinates given the rest of
+                  the state
                   (likelihood_flux_moments)
   lin_idx, lin_image, lin_source, lin_is_log
                   the refreshed coordinates: index in the parameter vector,
@@ -348,11 +349,15 @@ def likelihood_flux_moments(trace, correct=False):
     faint epoch).
 
     At every chunk of the draws (the hold from draws_from_step on) the
-    linear refresh stores, per chain, the likelihood's conditional Gaussian of each flux given the rest
-    of the state (scene, alignment, PSF): forced photometry on the data minus
-    that state's scene. The estimate is the mixture of those Gaussians over
-    the states: the mean of their means, and the mean of their variances plus
-    the scatter of their means, so the uncertainty of the scene is included.
+    linear refresh stores, per chain, the mean and covariance of the
+    likelihood's conditional of each flux given the rest of the state (scene,
+    alignment, PSF): forced photometry on the data minus that state's scene.
+    With a fixed variance plane the conditional is a Gaussian; with the
+    variance from the model it is not quite one, and the moments stored are
+    its own (hmc.make_linear_gibbs_fn integrates them). The estimate is the
+    mixture of those conditionals over the states: the mean of their means,
+    and the mean of their variances plus the scatter of their means, so the
+    uncertainty of the scene is included.
 
     The states were sampled with flux > 0, so the density of the conditional
     means m over the states carries the factor prod_k Phi(m_k / std_k) (the

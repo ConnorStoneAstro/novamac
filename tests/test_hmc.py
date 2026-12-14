@@ -376,8 +376,10 @@ def test_linear_gibbs_noise_model_samples_the_conditional():
     Two images of six pixels: a sky level (identity coordinate, Gaussian
     prior) and a flux on a profile over a base (log coordinate, flat-in-flux
     prior). After a few sweeps the chains follow the exact conditionals,
-    worked out on a grid; the Gaussian of fixed weights alone would not (its
-    mean is off by more than the tolerance)."""
+    worked out on a grid, and the moments the refresh reports are those of
+    the conditional (the flux's on the whole real line: before the
+    positivity constraint), from whatever state the chain is in, not those
+    of its Gaussian proposal."""
     M = 6
     profile = jnp.asarray([0.05, 0.2, 0.4, 0.2, 0.1, 0.05])
     base = 8.0
@@ -400,12 +402,12 @@ def test_linear_gibbs_noise_model_samples_the_conditional():
     fracs = []
     for _ in range(sweeps):
         key, k = jax.random.split(key)
-        x, frac, c_mean, _ = gibbs(jax.random.split(k, C), x, jnp.zeros((C, 2 * M)), jnp.ones(2))
+        x, frac, c_mean, c_cov = gibbs(jax.random.split(k, C), x, jnp.zeros((C, 2 * M)), jnp.ones(2))
         fracs.append(float(np.mean(np.asarray(frac))))
     assert 0.6 < fracs[-1] < 1.0, fracs  # a good proposal, but not the conditional itself
 
     def moments(grid, d, img):
-        v = floor + gain * img(grid)  # (grid, pixels)
+        v = floor + gain * np.maximum(img(grid), 0.0)  # (grid, pixels)
         logp = -0.5 * np.sum((d - img(grid)) ** 2 / v + np.log(v), axis=1)
         return grid, logp
 
@@ -420,8 +422,15 @@ def test_linear_gibbs_noise_model_samples_the_conditional():
     sky, flux = draws[:, 0], np.exp(draws[:, 1])
     assert abs(sky.mean() - sky_mean) < 5 * np.sqrt(sky_var / C) and abs(sky.var() / sky_var - 1) < 0.1, (sky.mean(), sky_mean, sky.var(), sky_var)
     assert abs(flux.mean() - flux_mean) < 5 * np.sqrt(flux_var / C) and abs(flux.var() / flux_var - 1) < 0.1, (flux.mean(), flux_mean, flux.var(), flux_var)
-    # the proposal's own mean (the weighted least squares of the current weights) is not the conditional's
-    assert abs(float(np.mean(np.asarray(c_mean)[:, 0])) - sky_mean) > 5 * np.sqrt(sky_var / C)
+    # the reported moments: the conditional's, for every chain (the weighted least squares of a chain's current
+    # weights is off by up to a tenth of the width here)
+    g, logp = moments(np.linspace(-35.0, 120.0, 160001), d_src, lambda c: base + c[:, None] * np.asarray(profile))
+    p = np.exp(logp - logp.max()); p /= p.sum()  # noqa: E702
+    free_mean, free_var = np.sum(p * g), np.sum(p * g**2) - np.sum(p * g) ** 2
+    c_mean, c_cov = np.asarray(c_mean, np.float64), np.asarray(c_cov, np.float64)
+    assert np.all(np.abs(c_mean[:, 0] - sky_mean) < 0.01 * np.sqrt(sky_var)) and np.allclose(c_cov[:, 0, 0], sky_var, rtol=0.02)
+    assert np.all(np.abs(c_mean[:, 1] - free_mean) < 0.01 * np.sqrt(free_var)) and np.allclose(c_cov[:, 1, 1], free_var, rtol=0.03)
+    assert np.all(c_cov[:, 0, 1] == 0)  # the two coordinates are of different images
 
 
 def test_linear_gibbs_ridge_is_per_coordinate():

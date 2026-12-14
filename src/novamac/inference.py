@@ -220,8 +220,10 @@ class Novamac:
     frozen_blocks = ()
     # Once per chunk the sky levels and point source fluxes are redrawn from
     # their exact conditional given everything else (hmc.make_linear_gibbs_fn):
-    # the model is linear in them, so this is a weighted least-squares solve
-    # per image. Only released coordinates take part. The conditional's mean
+    # the model is linear in them, so with a fixed variance plane this is a
+    # weighted least-squares solve per image; with the variance from the model
+    # that solve is the proposal of a Metropolis-Hastings move per image.
+    # Only released coordinates take part. The conditional's mean
     # and covariance (the likelihood's alone, before the prior and the
     # positivity of the flux) are stored per chunk: they are the
     # likelihood-only fluxes of products.likelihood_flux_moments.
@@ -640,7 +642,10 @@ class Novamac:
             if np.median(scatter) > 1e-3:
                 log("WARNING: the variance plane is not a straight line in the data pixel by pixel, so it was not built from these pixel "
                     "values (or the data do not hold the sky): the fitted gain is then too shallow. Give noise_floor and noise_gain.")  # fmt: skip
-            flat = ~(self.noise_gain > 0)  # a plane that does not rise with the flux: that image keeps its plane's level as a constant variance
+            # a plane that does not rise with the flux (the fitted gain moves the variance by less than a part in a
+            # million across the image's data, i.e. it is rounding): that image keeps its plane's level as a constant variance
+            span = np.array([np.ptp(self.data[n][usable[n]]) for n in range(self.n_images)])
+            flat = ~(self.noise_gain * span > 1e-6 * plane)
             if flat.any():
                 self.noise_floor, self.noise_gain = np.where(flat, plane, self.noise_floor), np.where(flat, 0.0, self.noise_gain)
                 log(f"the variance plane of {int(flat.sum())} of {self.n_images} images does not rise with the data: their variance is the "
@@ -651,12 +656,13 @@ class Novamac:
         if not (np.all(np.isfinite(self.noise_floor)) and np.all(np.isfinite(self.noise_gain)) and np.all(self.noise_gain >= 0) and np.all(model_var > 0)):
             raise ValueError(f"{self.name}: the noise model is not usable (floor {self.noise_floor}, gain {self.noise_gain}): the gain must not "
                              "be negative and floor + gain x the data's level must be positive")  # fmt: skip
-        electrons = np.where(self.noise_gain > 0, 1.0 / np.where(self.noise_gain > 0, self.noise_gain, 1.0), np.nan)  # per data unit
-        log(f"variance from the model: floor + gain x max(model, 0) per image, {source}; gain median {np.median(self.noise_gain):.4g} "
-            f"(data units per electron), floor median {np.median(self.noise_floor):.4g}, i.e. a read noise of "
-            f"{np.nanmedian(np.sqrt(np.maximum(self.noise_floor, 0.0)) * electrons):.3g} electrons; the data's level is "
-            f"{np.nanmedian(level * electrons):.4g} electrons per pixel (median); model variance at that level / the plane's median: "
-            f"{np.median(model_var / plane):.4f}")  # fmt: skip
+        text = (f"variance from the model: floor + gain x max(model, 0) per image, {source}; gain median {np.median(self.noise_gain):.4g} "
+                f"(data units per electron), floor median {np.median(self.noise_floor):.4g}")  # fmt: skip
+        if np.any(self.noise_gain > 0):
+            electrons = np.where(self.noise_gain > 0, 1.0 / np.where(self.noise_gain > 0, self.noise_gain, 1.0), np.nan)  # per data unit
+            text += (f", i.e. a read noise of {np.nanmedian(np.sqrt(np.maximum(self.noise_floor, 0.0)) * electrons):.3g} electrons; the data's "
+                     f"level is {np.nanmedian(level * electrons):.4g} electrons per pixel (median)")  # fmt: skip
+        log(text + f"; model variance at the data's level / the plane's median: {np.median(model_var / plane):.4f}")
 
     def _initial_scene(self, crtan):
         """The initial scene stacked with the given image offsets (init_scene.prepare_initial_scene)."""
@@ -1055,15 +1061,17 @@ class Novamac:
             xs = np.asarray(positions[:, scene_dev_idx], dtype=np.float64)[chains]
             return np.stack([jac.jj_diag(np.exp(2.0 * x).reshape(pix.I.shape), scale0) for x in xs])
 
-        def save(step, t, in_tether):
+        def save(step, in_tether):
+            # the levels are the chains' own at this moment (a chain the pacer has just sent down is saved with the z of its
+            # new level); saved_t is the median chain's diffusion time
+            t_each = level_t[pacer.level] if in_tether else np.zeros(C)
             save_chain_states(model, positions, group1, files.chains)
             trace["saved_step"].append(step)
-            trace["saved_t"].append(t)
+            trace["saved_t"].append(float(np.median(t_each)))
             trace["saved_level"].append(pacer.level.copy() if in_tether else np.full(C, n_levels))
             write_trace(tpath, trace)
             # the Tweedie estimate of the clean scene: of z at its level in the tether phase, of x in the hold
             y = positions.at[:, scene_dev_idx].set(z) if in_tether else positions
-            t_each = level_t[pacer.level] if in_tether else np.zeros(C)
             scene_hat.append(np.asarray(tweedie_fn(y, as_dev(t_each)), dtype=np.float32))
             np.savez(files.tweedie, scene_hat=np.stack(scene_hat), saved_step=np.array(trace["saved_step"]), saved_t=np.array(trace["saved_t"]))
             if in_tether:
@@ -1094,7 +1102,7 @@ class Novamac:
             f"{pacer.window} blocks (a level's band needs {pacer.quorum} chains); one more than {pacer.n_sigma:g} sigma below the band is let "
             f"through, named, and judged at the end of the run; at most {cycles_txt} cycles per level and {tether_total} in all"
         )
-        save(0, ts[0], True)
+        save(0, True)
         log(f"schedule: at most {tether_total} tether cycles + {self.hold_steps} hold = {total} steps in {n_chunks} chunks")
         fmt = lambda a: np.array2string(np.asarray(a), precision=3)  # noqa: E731
         adapt = lambda step, acc, warming: adapt_step_size(  # noqa: E731
@@ -1289,7 +1297,7 @@ class Novamac:
 
             if s1 % self.save_every == 0 or s1 == total:
                 with Timer("save state", timings, quiet=True):
-                    save(s1, ts[s1 - 1], in_tether)
+                    save(s1, in_tether)
 
             if in_tether:
                 rms = np.sqrt(-2.0 * np.asarray(ctrace["logtie"])[:, -1] / n_scene)  # rms of (x - what it is tied to) / the tie's width
