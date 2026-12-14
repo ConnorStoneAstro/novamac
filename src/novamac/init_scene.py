@@ -5,9 +5,10 @@ aperture point-source fluxes.
 
 The initial scene
 -----------------
-The start of the annealing is x_start = x_init + sigma(t_start) * z. The
-Tweedie denoiser then removes Gaussian noise as sigma_t falls, but anything
-in x_init that is not Gaussian noise it keeps as structure. A single visit
+Every chain starts at the initial scene (the prior-side copy at that scene
+plus Gaussian noise of the first level, see tether.py). The prior's
+denoiser removes Gaussian noise as the noise level falls, but anything in
+the initial scene that is not Gaussian noise it keeps as structure. A single visit
 interpolated to the scene grid is full of exactly that: its sky noise
 becomes blocks, the softplus keeps the positive ones as compact bright
 blocks in log space, and the denoiser reads them as faint sources that the

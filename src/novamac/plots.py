@@ -1,29 +1,35 @@
 """
-Diagnostic figures for a finished (or partially finished) run, from the
-products on disk (products.py). Every function takes the Novamac instance
-and writes PDFs next to the products:
+Figures of a finished or still running run, made from the products on disk
+(products.py). Every function takes the Novamac instance and writes its
+files next to the products. Steps are counted through the whole run: the
+tether phase (one step is one cycle; every chain walks down the ladder of
+noise levels at its own pace) and then the hold (HMC on the posterior at
+t = 0, whose states from draws_from_step on are the posterior draws).
 
-  {name}_sample_progress.pdf   log density / likelihood / prior, acceptance
-                               and step size, likelihood vs prior score on
-                               the scene block, predictor displacement and
-                               mass, divergences, all against HMC step with
-                               the warmup / releases / hold / restarts marked
-  {name}_sample_scene.pdf      the static scene (pixelated host, log scale)
+  {name}_sample_progress.pdf   against step, with the tether levels, the
+                               block releases, the hold and the first draw
+                               marked: log density; log likelihood and log
+                               prior; acceptance and step size; likelihood
+                               against prior score on the scene; the level
+                               of every chain and the mass matrix;
+                               divergences
+  {name}_sample_scene.pdf      the clean scene x (pixelated host, log scale)
                                at saved states through the run, one row per
                                chain, the point source position marked
-  {name}_sample_tweedie.pdf    the same states denoised by Tweedie's
-                               formula, x + sigma_t^2 score: the scene the
-                               likelihood sees (before the -v_t/2 mean shift)
+  {name}_sample_tweedie.pdf    the prior's estimate of the clean scene at
+                               the same states: exp(z + rho^2 score(z)) in
+                               the tether phase, the denoised scene x is
+                               tied to
   {name}_sample_fluxes.pdf     light curve from every saved state, the
-                               reference light curve overlaid, the posterior draws
-                               highlighted
+                               reference light curve overlaid, the posterior
+                               draws highlighted
   {name}_sample_flux_trace.pdf point-source flux of each non-template image
                                vs saved step
   {name}_sample_alignment_trace.pdf  image alignment offsets dx, dy (arcsec,
                                one line per image) and the point source
                                centre vs saved step
   {name}_sample_nuisance_trace.pdf   scene scale, per-image sky level and
-                               PSF n, Rd, q, PA vs saved step
+                               PSF n, FWHM, e1, e2 vs saved step
 and, at one saved state (the last of chain 0 by default), the image-level
 fit diagnostics:
   {name}_fit_fluxes.pdf, {name}_fit_target_shifts.pdf, {name}_core_pix_{linear,log}.png,
@@ -36,10 +42,7 @@ fit diagnostics:
 import traceback
 
 import astrophot as ap
-import caskade as ck
 import h5py
-import jax
-import jax.numpy as jnp
 import matplotlib
 
 matplotlib.use("Agg")
@@ -47,8 +50,6 @@ import matplotlib.patches as patches  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-from ._backend import DTYPE  # noqa: E402
-from .hmc import SCORE_FIELDS, block_indices, make_log_parts, make_sigma_fn, sampler_sde  # noqa: E402
 from .products import (  # noqa: E402
     collect_fluxes,
     draw_states,
@@ -89,26 +90,18 @@ def running_mean(x, window):
 
 
 def phase_marks(trace):
-    """(step, label) of the schedule's phase boundaries."""
-    warmup, anneal = int(trace["warmup_steps"]), int(trace["anneal_steps"])
-    marks = [(warmup, "anneal start"), (warmup + anneal, "hold (t=0)")]
-    starts = np.atleast_1d(trace["plateau_step"]).astype(int) if "plateau_step" in trace else np.zeros(0, dtype=int)
-    lengths = np.atleast_1d(np.asarray(trace.get("plateau_steps", 0), dtype=int))  # one number (older traces) or one per plateau
-    if len(starts) and np.any(lengths > 0):
-        for p0, t, n in zip(starts, np.atleast_1d(trace["plateau_t"]), np.broadcast_to(lengths, starts.shape)):
-            if p0 >= 0:
-                marks += [(p0, f"plateau (t={float(t):.2f})"), (p0 + int(n), "anneal resumes")]
-    if "draws_from_step" in trace and int(trace["draws_from_step"]) > warmup + anneal:
-        marks.append((int(trace["draws_from_step"]), "kernels fixed: draws"))
-    if int(trace.get("likelihood_on_step", 0)) > 0:
-        marks.append((int(trace["likelihood_on_step"]), "likelihood on"))
-    if "restart_step" in trace:
-        restarts = {}
-        reasons = trace["restart_reason"] if "restart_reason" in trace else [""] * len(trace["restart_step"])
-        for step, c, src, why in zip(trace["restart_step"], trace["restart_chain"], trace["restart_source"], reasons):
-            restarts.setdefault(int(step), []).append(f"{int(c)}<-{int(src)}" + (f" ({why})" if len(str(why)) else ""))
-        for step, names in restarts.items():
-            marks.append((step, "restart chain " + ", ".join(names)))
+    """(step, label) of the run's boundaries: the start of every tether level
+    (as the median chain reached it; each chain's own path is the level panel
+    of the progress figure), the block releases, the start of the hold and
+    the first posterior draw."""
+    hold_start = int(trace["anneal_steps"])  # the trace's name for the length of the tether phase
+    marks = [(hold_start, "hold (t=0)")]
+    levels = zip(np.atleast_1d(trace["plateau_step"]), np.atleast_1d(trace["plateau_steps"]), np.atleast_1d(trace["plateau_t"]))
+    for k, (start, length, t) in enumerate(levels):
+        if length > 0:
+            marks.append((int(start), f"level {k + 1} (t={float(t):.2f})"))
+    if int(trace["draws_from_step"]) > hold_start:
+        marks.append((int(trace["draws_from_step"]), "step sizes fixed: draws"))
     # blocks released in the same chunk share one label
     released = {}
     for name, t_rel, step in zip(trace["block_names"], trace["block_release_t"], trace["block_release_step"]):
@@ -120,6 +113,9 @@ def phase_marks(trace):
 
 
 def plot_progress(nm, trace=None):
+    """The run against step, one line per chain; see the module docstring for
+    the panels. Per-step quantities are drawn as recorded, per-chunk ones at
+    the chunk ends."""
     trace = nm.load_trace() if trace is None else trace
     done = int(trace["steps_done"])
     if done == 0:
@@ -127,15 +123,16 @@ def plot_progress(nm, trace=None):
         return None
     steps = np.arange(1, done + 1)
     n_chains = int(trace["num_chains"])
-    chunk_step = trace["chunk_step"]
-    n_chunks = int(np.sum(chunk_step <= done))
-    si = {f: i for i, f in enumerate(SCORE_FIELDS)}
+    n_chunks = int(np.sum(trace["chunk_step"] <= done))
+    chunk_step = trace["chunk_step"][:n_chunks]
+    si = {str(f): i for i, f in enumerate(trace["score_fields"])}
 
     fig, axes = plt.subplots(6, 1, figsize=(11, 18), sharex=True)
-    ax_lp, ax_parts, ax_acc, ax_score, ax_mass, ax_div = axes
+    ax_lp, ax_parts, ax_acc, ax_score, ax_level, ax_div = axes
     ax_prior = ax_parts.twinx()
     ax_eps = ax_acc.twinx()
     ax_cos = ax_score.twinx()
+    ax_mass = ax_level.twinx()
 
     ratio = lambda a, b: np.where((a > 0) & (b > 0), a / np.where(b > 0, b, 1.0), np.nan)  # noqa: E731
     offset_in = "prior_offset_value" in trace
@@ -145,62 +142,69 @@ def plot_progress(nm, trace=None):
         color = chain_color(c, n_chains)
         ax_lp.plot(steps, trace["logdensity"][:done, c], lw=0.8, color=color)
         # change since the first step (one baseline for all chains, the median
-        # over chains at step 0, so the chains compare): the absolute values are dominated by
-        # constants and the prior's 1/sigma scaling and tell nothing by eye
+        # over chains at step 0, so the chains compare): the absolute values
+        # are dominated by constants and the prior's 1/sigma scaling and tell
+        # nothing by eye. The per-step log L is the one the kernel evaluates,
+        # with the tether's extra variance until the hold, so it does not
+        # compare between levels; the plain log L at the chunk ends (dash-dot)
+        # does, and is the curve that shows the fit improving down the ladder.
         ax_parts.plot(steps, trace["loglik"][:done, c] - ll0, lw=0.8, color=color)
+        ax_parts.plot(chunk_step, trace["chunk_loglik"][:n_chunks, c] - ll0, lw=0.6, ls="-.", color=color)
         ax_prior.plot(steps, trace["logprior"][:done, c] - (0.0 if offset_in else lp0), lw=0.8, ls="--", color=color)
         ax_acc.plot(steps, running_mean(trace["accept_prob"][:done, c], 64), lw=0.8, color=color)
-        ax_eps.plot(chunk_step[:n_chunks], trace["step_size"][:n_chunks, c], lw=0.8, ls=":", color=color)
-        if "accept_prob_nuis" in trace and np.any(np.isfinite(trace["accept_prob_nuis"][:done, c])):
-            an = trace["accept_prob_nuis"][:done, c]
-            ax_acc.plot(steps, running_mean(np.where(np.isfinite(an), an, np.nan), 64), lw=0.8, ls="-.", color=color)
-            ax_eps.plot(chunk_step[:n_chunks], trace["step_size_nuis"][:n_chunks, c], lw=0.6, ls="--", color=color)
+        ax_eps.plot(chunk_step, trace["step_size"][:n_chunks, c], lw=0.8, ls=":", color=color)
+        an = trace["accept_prob_nuis"][:done, c]
+        if np.any(np.isfinite(an)):
+            ax_acc.plot(steps, running_mean(an, 64), lw=0.8, ls="-.", color=color)
+            ax_eps.plot(chunk_step, trace["step_size_nuis"][:n_chunks, c], lw=0.6, ls="--", color=color)
         if "gibbs_accept" in trace:
             ga = trace["gibbs_accept"][:n_chunks, c]
             ok = np.isfinite(ga)
-            ax_acc.scatter(chunk_step[:n_chunks][ok], ga[ok], s=6, marker="^", color=color, alpha=0.6)
+            ax_acc.scatter(chunk_step[ok], ga[ok], s=6, marker="^", color=color, alpha=0.6)
         sc = trace["scores"][:n_chunks, c]
         # what drives the scene: |likelihood score| / |prior score| on the scene block
-        ax_score.plot(chunk_step[:n_chunks], ratio(sc[:, si["lik_mnorm_scene"]], sc[:, si["prior_mnorm_scene"]]), lw=0.8, color=color)
-        ax_score.plot(chunk_step[:n_chunks], ratio(sc[:, si["lik_norm_scene"]], sc[:, si["prior_norm_scene"]]), lw=0.8, ls="--", color=color)
-        ax_cos.plot(chunk_step[:n_chunks], sc[:, si["cos_scene"]], lw=0.6, ls=":", color=color)
+        ax_score.plot(chunk_step, ratio(sc[:, si["lik_mnorm_scene"]], sc[:, si["prior_mnorm_scene"]]), lw=0.8, color=color)
+        ax_score.plot(chunk_step, ratio(sc[:, si["lik_norm_scene"]], sc[:, si["prior_norm_scene"]]), lw=0.8, ls="--", color=color)
+        ax_cos.plot(chunk_step, sc[:, si["cos_scene"]], lw=0.6, ls=":", color=color)
+        if "chunk_level" in trace:
+            # the chains share levels, so each is drawn slightly off its level to stay visible
+            level = trace["chunk_level"][:n_chunks, c].astype(float)
+            level = np.where(level >= 0, level + 1 + 0.5 * (c / max(n_chains - 1, 1) - 0.5), np.nan)
+            ax_level.step(chunk_step, level, where="pre", lw=0.8, color=color)
         div_steps = steps[trace["divergent"][:done, c]]
         ax_div.plot(div_steps, np.full(len(div_steps), c), "|", color=color, ms=10)
 
-    ax_lp.set_ylabel("log posterior density")
-    ax_parts.set_ylabel("log L - median chains log L(step 0)\n(solid)")
+    # the labels that take three lines are set smaller so they stay within their panel
+    ax_lp.set_ylabel("log density\ntether: of (x, z) at the chain's level\nhold: posterior", fontsize=8)
+    ax_parts.set_ylabel("log L - median chains log L(step 0)\nsolid: as sampled (tether: softened)\ndash-dot: plain, at the chunk ends", fontsize=8)
     ax_prior.set_ylabel("log prior relative to a typical\nnoised scene (dashed)" if offset_in else "log prior - median chains log prior(step 0)\n(dashed)")
-    ax_acc.set_ylabel("acceptance (running mean)\nscene HMC solid, non-scene dash-dot,\nGibbs fraction of images triangles")
+    ax_acc.set_ylabel("acceptance (running mean)\nscene solid, non-scene dash-dot,\nGibbs fraction of images triangles", fontsize=8)
     ax_acc.set_ylim(0, 1)
     ax_eps.set_ylabel("step size\nscene dotted, non-scene dashed")
     ax_eps.set_yscale("log")
     ax_score.axhline(1.0, color="k", lw=0.5)
-    ax_score.set_ylabel("scene |score L| / |score prior|\nmetric-weighted solid, raw dashed")
+    ax_score.set_ylabel("scene |score L| / |score prior|\nof the posterior at t = 0\nmetric-weighted solid, raw dashed", fontsize=8)
     ax_score.set_yscale("log")
     ax_cos.set_ylabel("cos(score_L, score_prior) (dotted)")
     ax_cos.set_ylim(-1, 1)
-    # predictor displacement (solid, left) and the fixed mass matrix's block
-    # medians (dotted, right)
-    ax_massr = ax_mass.twinx()
-    for c in range(n_chains):
-        color = chain_color(c, n_chains)
-        pr = trace["predictor_rms"][:done, c]
-        ax_mass.plot(steps, np.where(pr > 0, pr, np.nan), lw=0.6, color=color)
-    if "inv_mass0" in trace:
-        for name in ["scene"] + [str(n) for n in trace["block_names"]]:
-            idx = trace["scene_idx"] if name == "scene" else trace[f"block_idx_{name}"]
-            med = np.full(n_chunks, float(np.median(trace["inv_mass0"][idx])))
-            ax_massr.plot(chunk_step[:n_chunks], med, lw=0.8, ls=":", label=name)
+    # the level of every chain (solid, left; downwards = down the ladder) and
+    # the mass matrix's block medians (dotted, right)
+    n_levels = len(np.atleast_1d(trace["plateau_t"]))
+    ax_level.set_ylim(n_levels + 0.5, 0.5)
+    ax_level.set_yticks(range(1, n_levels + 1))
+    ax_level.set_ylabel("tether level of each chain (solid)\n1 = largest noise level")
+    for name in ["scene"] + [str(n) for n in trace["block_names"]]:
+        idx = trace["scene_idx"] if name == "scene" else trace[f"block_idx_{name}"]
+        med = np.full(n_chunks, float(np.median(trace["inv_mass0"][idx])))
+        ax_mass.plot(chunk_step, med, lw=0.8, ls=":", label=name)
     ax_mass.set_yscale("log")
-    ax_mass.set_ylabel("predictor rms displacement (scene, solid)")
-    ax_massr.set_yscale("log")
-    ax_massr.set_ylabel("inv_mass0 block median (dotted)")
-    ax_massr.legend(loc="upper right", fontsize=7, ncol=3)
+    ax_mass.set_ylabel("inv_mass0 block median (dotted)")
+    ax_mass.legend(loc="upper right", fontsize=7, ncol=3)
     ax_div.set_ylabel("divergent transitions")
     ax_div.set_yticks(range(n_chains))
     ax_div.set_yticklabels([f"chain {c}" for c in range(n_chains)])
     ax_div.set_ylim(-0.5, n_chains - 0.5)
-    ax_div.set_xlabel("HMC step")
+    ax_div.set_xlabel("step (tether cycles, then the hold's HMC steps)")
 
     for step, label in phase_marks(trace):
         for ax in axes:
@@ -218,8 +222,8 @@ def plot_progress(nm, trace=None):
 
 def _trace_panel(ax, saved_step, series, n_chains, trace, ylabel, log_scale=False, band=None):
     """series[c]: (n_saved, k) lines for chain c, drawn like the flux traces
-    (one line per image, chain colour, phase marks); `band` = (lo, hi) shades
-    a reference range."""
+    (one line per image, chain colour, the run's boundaries marked); `band` =
+    (lo, hi) shades a reference range."""
     if band is not None:
         ax.axhspan(band[0], band[1], color="0.9", zorder=0)
     for c in range(n_chains):
@@ -236,9 +240,9 @@ def _trace_panel(ax, saved_step, series, n_chains, trace, ylabel, log_scale=Fals
 
 
 def plot_lightcurve(nm, fluxes=None, trace=None):
-    """Flux vs MJD (or image index) for every saved state; the states saved
-    once every kernel was fixed are the posterior draws and are highlighted,
-    earlier states are grey. The reference light curve, if given, is overlaid."""
+    """Flux vs MJD (or image index) for every saved state; the posterior
+    draws (products.draw_states) are highlighted, the states before them are
+    grey. The reference light curve, if given, is overlaid."""
     trace = nm.load_trace() if trace is None else trace
     n_chains = int(trace["num_chains"])
     fluxes = collect_fluxes(nm.files, n_chains) if fluxes is None else fluxes
@@ -254,8 +258,8 @@ def plot_lightcurve(nm, fluxes=None, trace=None):
             for k in np.where(~final)[0]:
                 ax.scatter(x[keep], fluxes[c, k, p, keep], s=4, c="0.6", alpha=0.3, lw=0)
             for k in np.where(final)[0]:
-                ax.scatter(x[keep], fluxes[c, k, p, keep], s=12, c=color, alpha=0.8, lw=0)
-            ax.scatter([], [], c=color, label=f"chain {c} (posterior draws)")
+                ax.scatter(x[keep], fluxes[c, k, p, keep], s=12, color=color, alpha=0.8, lw=0)
+            ax.scatter([], [], color=color, label=f"chain {c} (posterior draws)")
         ax.scatter([], [], c="0.6", label="earlier states")
         if nm.reference_flux is not None:
             ax.scatter(x[keep], nm.reference_flux[keep], c="k", marker="x", label="reference", zorder=5)
@@ -272,7 +276,8 @@ def plot_lightcurve(nm, fluxes=None, trace=None):
 
 
 def plot_flux_traces(nm, fluxes=None, trace=None):
-    """Flux of each non-template image against saved step."""
+    """Flux of each non-template image against saved step, the run's
+    boundaries marked."""
     trace = nm.load_trace() if trace is None else trace
     n_chains = int(trace["num_chains"])
     fluxes = collect_fluxes(nm.files, n_chains) if fluxes is None else fluxes
@@ -290,7 +295,7 @@ def plot_flux_traces(nm, fluxes=None, trace=None):
         for step, label in phase_marks(trace):
             ax.axvline(step, color="k", ls=":", lw=0.6)
         ax.set_yscale("log")
-        ax.set_xlabel("HMC step")
+        ax.set_xlabel("step")
         ax.set_ylabel("Flux (one line per non-template image)")
         ax.set_title(f"{nm.name}: point source {p} flux traces")
         ax.legend()
@@ -308,7 +313,8 @@ def plot_parameter_traces(nm, trace=None):
       {name}_sample_alignment_trace.pdf  image alignment offsets dx, dy (crtan minus
                                          the input WCS, arcsec; grey band = one
                                          data pixel) and the point source centre
-      {name}_sample_nuisance_trace.pdf   scene scale, sky level and the Moffat PSF n, Rd, q, PA
+      {name}_sample_nuisance_trace.pdf   scene scale, sky level and the PSF's sampled
+                                         coordinates n, FWHM, e1, e2
     """
     trace = nm.load_trace() if trace is None else trace
     n_chains = int(trace["num_chains"])
@@ -337,7 +343,7 @@ def plot_parameter_traces(nm, trace=None):
     _trace_panel(axes[2], saved_step, centre, n_chains, trace, "point source centre x, y [arcsec]")
     axes[0].set_title(f"{nm.name}: image alignment offsets (one line per image; grey = one data pixel) and point source centre")
     axes[0].legend(fontsize=8)
-    axes[-1].set_xlabel("HMC step")
+    axes[-1].set_xlabel("step")
     p1 = nm.files.figure("sample_alignment_trace")
     fig.savefig(p1, bbox_inches="tight")
     plt.close(fig)
@@ -351,7 +357,7 @@ def plot_parameter_traces(nm, trace=None):
     _trace_panel(axes[5], saved_step, psf["e2"], n_chains, trace, "PSF e2")
     axes[0].set_title(f"{nm.name}: scene scale, per-image sky and PSF traces (one line per image)")
     axes[0].legend(fontsize=8)
-    axes[-1].set_xlabel("HMC step")
+    axes[-1].set_xlabel("step")
     p2 = nm.files.figure("sample_nuisance_trace")
     fig.savefig(p2, bbox_inches="tight")
     plt.close(fig)
@@ -362,15 +368,16 @@ def _pick_states(n_saved, max_panels):
     return np.unique(np.round(np.linspace(0, n_saved - 1, min(max_panels, n_saved))).astype(int))
 
 
-def _panel_grid(nm, images, pick, saved_step, saved_t, scales, reference, vmin, vmax, title, what, marks=None):
+def _panel_grid(nm, images, pick, saved_step, saved_t, scales, vmin, vmax, title, what, marks=None):
     """images (chains, n_saved, H, W) in physical flux, shown at the picked
-    states (log10, common colour scale), one row per chain; `reference`
-    (chains?, H, W) adds a last column; `marks` (chains, n_saved, P, 2) are
-    point-source positions in scene pixels (col, row) at each saved state,
-    drawn as small open circles (thin, translucent, so the scene underneath
-    stays visible)."""
+    states (log10, common colour scale), one row per chain. The column
+    titles give the step and the median chain's diffusion time, and each
+    panel's scene scale when `scales` (chains, n_saved) is given. `marks`
+    (chains, n_saved, P, 2) are point-source positions in scene pixels (col,
+    row) at each saved state, drawn as small open circles (thin, translucent,
+    so the scene underneath stays visible)."""
     n_chains = images.shape[0]
-    n_cols = len(pick) + (1 if reference is not None else 0)
+    n_cols = len(pick)
     fig, axes = plt.subplots(n_chains, n_cols, figsize=(1.6 * n_cols, 1.8 * n_chains + 0.6), squeeze=False)
     for c in range(n_chains):
         for ax, k in zip(axes[c], pick):
@@ -388,12 +395,6 @@ def _panel_grid(nm, images, pick, saved_step, saved_t, scales, reference, vmin, 
             if scales is not None:
                 label += f"scale {float(scales[c][k]):.3g}"
             ax.set_title(label, fontsize=7)
-        if reference is not None:
-            ax = axes[c, -1]
-            ax.imshow(np.log10(np.clip(reference[min(c, len(reference) - 1)], 1e-30, None)), cmap="inferno", origin="lower", vmin=vmin, vmax=vmax, interpolation="none")
-            ax.set_xticks([])
-            ax.set_yticks([])
-            ax.set_title("prior's own\nsampler (pflow)" if c == 0 else "", fontsize=7)
         axes[c, 0].set_ylabel(f"chain {c}", fontsize=8)
     fig.suptitle(title, fontsize=10)
     fig.tight_layout()
@@ -429,74 +430,48 @@ def _scene_states(nm, trace, max_panels):
     n_saved = scenes.shape[1]
     marks = scene_pixel_marks(nm, np.transpose(centres, (1, 0, 2, 3)), scenes.shape[-2:])  # (chains, saved, P, 2)
     pick = _pick_states(n_saved, max_panels)
-    reference = trace["pflow_reference"] if "pflow_reference" in trace else None  # prior-only runs
-    # common log colour scale from the final states (and the reference), so
-    # the early noise is shown on the scale of the final galaxy
-    final = np.log10(np.clip(scenes[:, -1] if reference is None else np.concatenate([scenes[:, -1], reference]), 1e-30, None))
+    # common log colour scale from the last saved states, so every state is
+    # shown on the scale of the galaxy the run arrives at
+    final = np.log10(np.clip(scenes[:, -1], 1e-30, None))
     vmin, vmax = np.percentile(final, [1, 99.8])
-    return scenes, scales, marks, pick, reference, vmin, vmax
+    return scenes, scales, marks, pick, vmin, vmax
 
 
 def plot_scenes(nm, trace=None, max_panels=16):
-    """The scene at evenly spaced saved states (always the first and last),
-    with the point-source position(s) at that state marked by a small open
-    circle."""
+    """The scene x, the clean scene the likelihood sees, at evenly spaced
+    saved states (always the first and last), with the point-source
+    position(s) at that state marked by a small open circle."""
     trace = nm.load_trace() if trace is None else trace
-    scenes, scales, marks, pick, reference, vmin, vmax = _scene_states(nm, trace, max_panels)
+    scenes, scales, marks, pick, vmin, vmax = _scene_states(nm, trace, max_panels)
     n_saved = scenes.shape[1]
     return _panel_grid(
-        nm, scenes, pick, trace["saved_step"][:n_saved], trace["saved_t"][:n_saved], scales, reference, vmin, vmax,
-        f"{nm.name}: scene I (log10, prior units, common colour scale) through the annealing; model = scale x I; o = point source",
+        nm, scenes, pick, trace["saved_step"][:n_saved], trace["saved_t"][:n_saved], scales, vmin, vmax,
+        f"{nm.name}: scene I (log10, prior units, common colour scale) through the tether phase and the hold; model = scale x I; o = point source",
         "sample_scene", marks=marks,
     )  # fmt: skip
 
 
 def plot_tweedie(nm, trace=None, max_panels=16):
     """
-    The Tweedie estimate of the clean scene, x + sigma_t^2 * score(x, t), at
-    the same saved states and on the same colour scale as the scene figure.
-    This is the scene the likelihood sees during the annealing (before the
-    -v_t/2 mean shift); at the t = 0 states the sampler evaluates the
-    likelihood on x itself, and the panel then shows what the denoiser would
-    still do at sigma_min. Read from the sampler's Tweedie file; recomputed
-    (one prior gradient per chain and state) only for runs made without it.
+    The prior's estimate of the clean scene at the same saved states and on
+    the same colour scale as the scene figure, read from the sampler's
+    Tweedie file. In the tether phase it is exp(z + rho^2 score(z)) with z
+    and rho those of the chain's own level: the denoised scene the tie pulls
+    x towards, so next to the scene figure it shows whether x and the prior
+    agree. In the hold it is the same estimate of x itself at the prior's
+    smallest noise level, i.e. what the denoiser would still change.
     """
     trace = nm.load_trace() if trace is None else trace
-    _, _, marks, pick, _, vmin, vmax = _scene_states(nm, trace, max_panels)
-    n_chains = int(trace["num_chains"])
-    saved_step = trace["saved_step"]
-    saved_t = trace["saved_t"]
-    tw = nm.files.tweedie
-    if tw.exists():
-        # written by the sampler at every save: (saved, chains, H, W)
-        images = np.transpose(np.load(tw)["scene_hat"], (1, 0, 2, 3)).astype(np.float64)
-        if images.shape[1] <= int(max(pick)):
-            pick = pick[pick < images.shape[1]]
-    else:  # a run made without it: recompute, one prior gradient per (chain, state)
-        log("no Tweedie file from the sampler; recomputing the estimates")
-        model = nm.build_model()
-        with ck.ValidContext(model):
-            _, group1 = model.get_values()
-        _, log_prior, _ = make_log_parts(model, jnp.asarray(group1, DTYPE))
-        score_fn = jax.jit(jax.grad(log_prior))
-        sigma_fn = make_sigma_fn(sampler_sde(model))
-        pix = model.models.pixelated_batch_model.model
-        scene_idx = jnp.asarray(block_indices(model, [pix.I.logI]))
-        images = np.full((n_chains, int(max(pick)) + 1) + tuple(pix.I.shape), np.nan)
-        with h5py.File(nm.files.chains, "r") as h5:
-            for c in range(n_chains):
-                for k in pick:
-                    load_chain_state(model, h5, int(k), c)
-                    with ck.ValidContext(model):
-                        x, _ = model.get_values()
-                    x = jnp.asarray(x, DTYPE)
-                    t = float(saved_t[k])
-                    x_hat = x[scene_idx] + float(sigma_fn(t)) ** 2 * score_fn(x, t)[scene_idx]
-                    images[c, k] = np.exp(np.asarray(x_hat, dtype=np.float64)).reshape(pix.I.shape)
+    if not nm.files.tweedie.exists():
+        log(f"{nm.name}: no Tweedie file, skipping the Tweedie figure")
+        return None
+    _, _, marks, pick, vmin, vmax = _scene_states(nm, trace, max_panels)
+    images = np.transpose(np.load(nm.files.tweedie)["scene_hat"], (1, 0, 2, 3)).astype(np.float64)  # (chains, saved, H, W)
+    pick = pick[pick < images.shape[1]]  # a run read while it saves can hold a state more in the chain file than in the Tweedie file
     return _panel_grid(
-        nm, images, pick, saved_step, saved_t, None, None, vmin, vmax,
-        f"{nm.name}: Tweedie estimate exp(x + sigma_t^2 score) (log10, scene figure's colour scale): "
-        "the scene the likelihood sees before the -v_t/2 mean shift; o = point source",
+        nm, images, pick, trace["saved_step"], trace["saved_t"], None, vmin, vmax,
+        f"{nm.name}: the prior's estimate of the clean scene, exp(z + rho^2 score(z)) at each chain's level "
+        "(log10, scene figure's colour scale); o = point source",
         "sample_tweedie", marks=marks,
     )  # fmt: skip
 
@@ -687,11 +662,11 @@ def plot_all(nm, raise_errors=False):
             log(f"source {p}: posterior flux over {n_draws} draws, first/last transient image "
                 f"{mean[p, sn[0]]:.4g} +- {std[p, sn[0]]:.3g} / {mean[p, sn[-1]]:.4g} +- {std[p, sn[-1]]:.3g}")
     else:
-        log("no posterior draws saved yet (the hold has not reached the fixed-kernel phase)")
+        log("no posterior draws saved yet (the run has not reached draws_from_step)")
     like = likelihood_flux_moments(trace)
     if like is not None and len(sn):
         for p in range(like["mean"].shape[0]):
-            log(f"source {p}: likelihood-only flux (no positivity) over {like['n_states']} draw-phase states "
+            log(f"source {p}: likelihood-only flux (no positivity) over {like['n_states']} states of the draws "
                 f"(estimated positivity offset, not removed, up to {-np.nanmin(like['shift'][p]):.2f} sigma), "
                 f"first/last transient image {like['mean'][p, sn[0]]:.4g} +- {like['std'][p, sn[0]]:.3g} / "
                 f"{like['mean'][p, sn[-1]]:.4g} +- {like['std'][p, sn[-1]]:.3g}")

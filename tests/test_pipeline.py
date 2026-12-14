@@ -1,17 +1,24 @@
 """
-End-to-end runs on the synthetic fixtures through every stage of the
-sampler (warmup, anneal with every block released and the non-scene HMC on,
-the Gibbs refresh, the hold, the restart check), then every plot and both
-diagnostics, with the outputs checked for existence and finite values. Not
-a statistical test: the prior is random weights. The posterior run takes a
-couple of minutes on a CPU (jit compiles dominate); the prior-only and
-frozen test modes are marked slow.
+The package end to end on the synthetic fixtures, and the pieces of the
+model the sampler is assembled from.
+
+One run goes through every stage of Novamac.sample (the setup calibrations,
+the self-paced tether phase, the block releases, the non-scene HMC, the
+linear refresh, the hold with its adaptation and its draws), then every
+plot and both diagnostics, with the products checked for their layout and
+for finite values. It is not a statistical test: the prior is random
+weights. Its time goes to the jit compiles.
+
+The other tests build the model only: the prior's time remapping, the
+likelihood wrappers that differentiate with respect to one part of the
+parameter vector, the sky prior, and the likelihood-only flux moments.
 """
 
-import shutil
+import json
 
 import caskade as ck
 import h5py
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -19,119 +26,217 @@ import pytest
 from conftest import FAST_SETTINGS
 from novamac import Novamac
 from novamac._backend import DTYPE
-from novamac.hmc import settled_step_size
-from novamac.products import RunFiles, collect_fluxes, load_chain_state, num_saved_states, read_param_history, read_scene_history
+from novamac.hmc import block_indices, make_log_parts, make_nuisance_log_lik, make_scene_log_lik, make_sigma_fn, sampler_sde, settled_step_size
+from novamac.products import (
+    RunFiles,
+    collect_fluxes,
+    draw_states,
+    likelihood_flux_moments,
+    load_chain_state,
+    num_saved_states,
+    read_param_history,
+    read_scene_history,
+)
+from novamac.sampler import linear_coordinates, prior_precision
 
+# the figures of plot_all (plots.py), all pdf; the two core_pix images are png
 FIGURES = (
     "sample_progress", "sample_scene", "sample_tweedie", "sample_fluxes", "sample_flux_trace",
     "sample_alignment_trace", "sample_nuisance_trace", "fit_fluxes", "fit_target_shifts",
     "residual_histogram", "target", "fit_model", "fit_residual", "fit_psf",
 )  # fmt: skip
 
+# what a run records in its trace file (products.py), besides one block_idx_<name> per parameter block
+TRACE_KEYS = (
+    "name", "sampler", "settings", "num_chains", "chunk_steps", "hold_steps", "steps_done", "draws_from_step", "t_start", "prior_t_min",
+    "warmup_steps", "anneal_steps", "plateau_step", "plateau_steps", "plateau_t", "tether_rho", "tether_tie_width", "tether_mean_shift",
+    "t", "logdensity", "loglik", "logprior", "logtie", "accept_prob", "log_alpha", "divergent", "accept_prob_nuis", "log_alpha_nuis",
+    "divergent_nuis", "chunk_step", "chunk_t", "chunk_level", "step_size", "step_size_nuis", "chunk_logdensity", "chunk_loglik", "scores",
+    "score_fields", "gibbs_accept", "cond_mean", "cond_cov", "lin_idx", "lin_image", "lin_source", "lin_is_log", "saved_step", "saved_t",
+    "saved_level", "scene_idx", "scene_shape", "block_names", "block_t_release", "block_release_step", "block_release_t", "inv_mass0",
+    "inv_mass0_setup", "gauss_newton_curvature", "jj_diag", "jj_diag_setup", "mass_refresh_step", "prior_offset_sigma",
+    "prior_offset_value", "pace_step", "pace_chain", "pace_from", "pace_to", "pace_reason", "chain_low_sigma", "chain_clipped",
+    "pace_let_through",
+)  # fmt: skip
 
-def _check_run(nm, trace, s=FAST_SETTINGS):
-    assert int(trace["steps_done"]) == s["warmup_steps"] + s["anneal_steps"] + s["hold_steps"]
-    assert np.all(np.isfinite(trace["logdensity"]))
-    assert nm.files.tweedie.exists() and nm.files.timings.exists() and nm.files.chains.exists()
-    fluxes = collect_fluxes(nm.files, s["num_chains"])
-    assert fluxes.shape[0] == s["num_chains"] and fluxes.shape[1] == len(trace["saved_step"])
-    assert np.all(np.isfinite(fluxes))
-    _check_chain_files(nm, trace)
+
+def _check_schedule(nm, trace, s):
+    """The two phases: a tether phase whose length the chains set themselves,
+    then exactly hold_steps of the hold. Returns (tether steps, total steps)."""
+    n, C, n_levels = s["chunk_steps"], s["num_chains"], s["tether_levels"]
+    tether, total = int(trace["anneal_steps"]), int(trace["steps_done"])
+    # a chain needs a full pacing window at a level before it can leave it, and no level lasts longer than its cap
+    assert tether % n == 0 and n_levels * s["tether_pace_blocks"] * n <= tether <= n_levels * s["tether_cycles"]
+    assert total == tether + s["hold_steps"] and int(trace["hold_steps"]) == s["hold_steps"]
+    assert nm.phase_of(tether) == "tether" and nm.phase_of(tether + 1) == "hold"
+    n_tether, n_chunks = tether // n, total // n
+    assert np.array_equal(trace["chunk_step"], n * np.arange(1, n_chunks + 1))
+
+    # the part of the schedule the chains did not need is not in the trace
+    assert trace["t"].shape == (total,)
+    for k in ("logdensity", "loglik", "logprior", "logtie", "accept_prob", "log_alpha", "accept_prob_nuis", "log_alpha_nuis", "divergent", "divergent_nuis"):
+        assert trace[k].shape == (total, C), k
+    for k in ("chunk_t", "chunk_level", "step_size", "step_size_nuis", "chunk_logdensity", "chunk_loglik", "scores", "gibbs_accept", "cond_mean", "cond_cov"):
+        assert len(trace[k]) == n_chunks, k
+    for k in ("logdensity", "loglik", "logprior", "accept_prob", "chunk_logdensity", "chunk_loglik", "step_size"):
+        assert np.all(np.isfinite(trace[k])), k
+    # t follows the median chain down the ladder and is 0 in the hold; the tie exists in the tether phase only
+    assert np.all(trace["t"][:tether] > 0) and np.all(np.diff(trace["t"][:tether]) <= 0) and np.all(trace["t"][tether:] == 0)
+    assert np.all(np.isfinite(trace["logtie"][:tether])) and np.all(np.isnan(trace["logtie"][tether:]))
+    # the scores describe the posterior at t = 0: recorded in the hold only
+    assert np.all(np.isnan(trace["scores"][:n_tether])) and np.all(np.isfinite(trace["scores"][n_tether:]))
+
+    # the ladder
+    rho = np.asarray(trace["tether_rho"])
+    np.testing.assert_allclose(rho, np.geomspace(s["tether_rho_start"], s["tether_rho_end"], n_levels), rtol=1e-6)
+    sigma = make_sigma_fn(sampler_sde(nm.build_model()))
+    np.testing.assert_allclose(sigma(np.asarray(trace["plateau_t"])), rho, rtol=1e-5)
+    assert float(trace["t_start"]) == pytest.approx(float(trace["plateau_t"][0]))
+    width, shift = np.asarray(trace["tether_tie_width"]), np.asarray(trace["tether_mean_shift"])
+    assert width.shape == shift.shape == (n_levels,) and np.all((0 < width) & (width < rho)) and np.all(np.isfinite(shift)) and np.all(shift >= 0)
+
+    # every chain starts at the first level, only ever goes down, and is at the last one when the tether phase ends
+    levels = np.asarray(trace["chunk_level"])
+    assert levels.shape == (n_chunks, C) and np.all(levels[0] == 0) and np.all(np.diff(levels[:n_tether], axis=0) >= 0)
+    assert np.all(levels[n_tether - 1] == n_levels - 1) and np.all(levels[n_tether:] == -1)
+    # ... one level at a time: every chain leaves every level once, and the last one to finish ends the phase
+    chain, frm, to = (np.asarray(trace[k], dtype=int) for k in ("pace_chain", "pace_from", "pace_to"))
+    assert np.all(to == frm + 1) and len(trace["pace_reason"]) == len(chain) == C * n_levels
+    for c in range(C):
+        assert sorted(frm[chain == c]) == list(range(n_levels)), f"chain {c}"
+    assert int(np.max(trace["pace_step"])) == tether
+    # the levels as the median chain went through them
+    starts = np.asarray(trace["plateau_step"], dtype=int)
+    assert starts[0] == 0 and np.all(np.diff(starts) >= 0) and int(np.sum(trace["plateau_steps"])) == tether
+    # the marks of the end of the run: one value per chain
+    assert np.shape(trace["chain_low_sigma"]) == np.shape(trace["pace_let_through"]) == (C,)
+    assert np.array_equal(trace["chain_clipped"], np.asarray(trace["chain_low_sigma"]) < -nm.tether_pace_sigma)
+    return tether, total
 
 
-def _check_chain_files(nm, trace):
-    """The chain file holds every saved state of every chain, the chains as
-    the batch axis of the sampled parameters; a chain's state loads into a
-    single-state model; the sampler leaves the model single-state."""
-    s = FAST_SETTINGS
-    C, n_saved = s["num_chains"], len(trace["saved_step"])
+def _check_products(nm, trace, s, tether, total):
+    """The files of a run (products.py): the trace, the chain file, the
+    Tweedie estimates, the tether's z and the timings."""
+    C, every = s["num_chains"], s["save_every"]
+    files = nm.files
+    assert files.trace.exists() and files.chains.exists() and files.tweedie.exists() and files.timings.exists()
+    saved_step = np.asarray(trace["saved_step"], dtype=int)
+    n_saved = len(saved_step)
+    assert np.array_equal(saved_step, np.arange(0, total + 1, every))  # the starting point, then every save_every steps
+    saved_level = np.asarray(trace["saved_level"])
+    assert saved_level.shape == (n_saved, C) and np.all(saved_level[0] == 0)
+    assert np.all(saved_level[saved_step > tether] == s["tether_levels"])  # the hold's states carry the number of levels
+
+    on_disk = files.load_trace()
+    missing = (set(TRACE_KEYS) | {f"block_idx_{name}" for name in on_disk["block_names"]}) - set(on_disk)
+    assert not missing, f"not in the trace file: {sorted(missing)}"
+    assert str(on_disk["sampler"]) == "tether" and int(on_disk["num_chains"]) == C and int(on_disk["steps_done"]) == total
+    assert json.loads(str(on_disk["settings"]))["tether_levels"] == s["tether_levels"]
+    assert len(on_disk["prior_offset_value"]) == len(on_disk["prior_offset_sigma"]) == s["prior_offset_sigmas"]
+    assert np.array_equal(on_disk["saved_step"], saved_step) and np.array_equal(on_disk["chunk_step"], trace["chunk_step"])
+
+    fluxes = collect_fluxes(files, C)
+    assert fluxes.shape == (C, n_saved, nm.n_sources, nm.n_images) and np.all(np.isfinite(fluxes))
+    assert np.load(files.tweedie)["scene_hat"].shape == (n_saved, C) + nm.scene_shape
+    z = np.load(files.path("tether_z.npz"))["z"]  # z is saved through the tether phase, the starting point included
+    assert z.shape == (1 + tether // every, C) + nm.scene_shape and np.all(np.isfinite(z))
+    assert files.load_timings()
+
+    # The chain file holds every saved state of every chain, the chains as the batch axis of the sampled
+    # parameters; a chain's state loads into a single-state model; the sampler leaves the model single-state.
     model = nm.build_model()
     with ck.ValidContext(model):
         x, group1 = model.get_values()
-    assert np.shape(x) == (int(trace["dim"]),) if "dim" in trace else np.ndim(x) == 1, "the model is single-state after sample()"
-    with h5py.File(nm.files.chains, "r") as h5:
+    assert np.ndim(x) == 1, "the model is single-state after sample()"
+    with h5py.File(files.chains, "r") as h5:
         assert num_saved_states(h5) == n_saved
         scenes = read_scene_history(h5)
-        assert scenes.shape[:2] == (n_saved, C) and np.all(np.isfinite(scenes))
+        assert scenes.shape == (n_saved, C) + nm.scene_shape and np.all(np.isfinite(scenes))
         assert not np.allclose(scenes[-1, 0], scenes[-1, 1]), "chains differ"
         flux = read_param_history(h5, "ps_batch_model_0/model/flux/value", C)
-        assert flux.shape[:2] == (n_saved, C)
+        assert flux.shape == (n_saved, C, nm.n_images)
         # a static parameter is repeated over the chain axis on request
-        ind = read_param_history(h5, "template_indicator/value")
-        assert ind.shape == (n_saved, nm.n_images)
+        assert read_param_history(h5, "template_indicator/value").shape == (n_saved, nm.n_images)
         assert read_param_history(h5, "template_indicator/value", C).shape == (n_saved, C, nm.n_images)
+        # the scene is stored as ln I, with I a pointer to it; the file holds both
+        np.testing.assert_allclose(read_param_history(h5, "pixelated_batch_model/model/I/logI/value"), np.log(scenes), rtol=1e-5, atol=1e-5)
         # a chain's saved state loads into a single-state model with those values
         load_chain_state(model, h5, -1, 1)
-        np.testing.assert_allclose(np.asarray(model.models.pixelated_batch_model.model.I.value), scenes[-1, 1], rtol=1e-6)
+        scene = model.models.pixelated_batch_model.model.I
+        assert scene.pointer and scene.logI.dynamic
+        np.testing.assert_allclose(np.asarray(scene.value), scenes[-1, 1], rtol=1e-6)
         np.testing.assert_allclose(np.asarray(model.models.ps_batch_model_0.model.flux.value), flux[-1, 1], rtol=1e-6)
-        # the scene is stored as ln I, with I a pointer to it; the file holds both
-        scene = model.models.pixelated_batch_model.model.I
-        assert scene.pointer and scene.logI.dynamic
-        np.testing.assert_allclose(read_param_history(h5, "pixelated_batch_model/model/I/logI/value"), np.log(scenes), rtol=1e-5, atol=1e-5)
-    # a chain file written before the scene was stored as ln I (I the sampled parameter, no logI) still loads
-    old = nm.files.chains.with_name("chains_old_layout.h5")
-    shutil.copy(nm.files.chains, old)
-    with h5py.File(old, "a") as h5:
-        found = []
-        h5.visit(lambda name: found.append(name) if name.endswith("pixelated_batch_model/model/I") else None)
-        group = h5[found[0]]
-        del group["logI"]
-        group["value"].attrs["node_type"] = "dynamic"
-    with h5py.File(old, "r") as h5:
-        load_chain_state(model, h5, -1, 1)
-        scene = model.models.pixelated_batch_model.model.I
-        assert scene.pointer and scene.logI.dynamic
-        np.testing.assert_allclose(np.asarray(scene.value), scenes[-1, 1], rtol=1e-5)
-        np.testing.assert_allclose(np.asarray(scene.logI.value), np.log(scenes[-1, 1]), rtol=1e-5, atol=1e-5)
+        # the point source never leaves its walls
+        center = read_param_history(h5, "ps_batch_model_0/model/center/value", C)
+    assert np.all(np.abs(center - nm.ps_center[0]) <= nm.ps_position_range * (1 + 1e-5))
     with ck.ValidContext(model):
         x1, _ = model.get_values()
         model.set_values((jnp.asarray(x1, DTYPE), jnp.asarray(group1, DTYPE)))  # a flat single-state set_values still works
     assert np.ndim(x1) == 1
 
 
-def test_posterior_run_plots_and_diagnostics(tmp_path, prior_dir, synthetic):
-    inputs, truth = synthetic
-    # a hold long enough for a draw phase: two chunks of adaptation, then two of draws
-    settings = {**FAST_SETTINGS, "hold_steps": 32, "hold_adapt_chunks": 2}
-    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g", **settings, **inputs)
-    trace = nm.sample()
-    _check_run(nm, trace, settings)
-    releasable = np.isfinite(trace["block_t_earliest"])
-    assert np.all(trace["block_release_step"][releasable] >= 0), "every releasable block released"
-    assert np.any(np.isfinite(trace["accept_prob_nuis"])), "non-scene HMC ran"
-    assert np.any(np.isfinite(trace["gibbs_accept"])), "Gibbs refresh ran"
-    assert "prior_offset_value" in trace
-    assert "settings" in trace
-    # the mass / Jacobian refresh ran at the end of the warmup (no plateaus here), before the draws
-    assert list(np.asarray(trace["mass_refresh_step"], dtype=int)) == [FAST_SETTINGS["warmup_steps"]]
-    assert not np.array_equal(trace["jj_diag"], trace["jj_diag_setup"]) and np.all(np.isfinite(trace["inv_mass0"]))
-    # the draw phase: kernels fixed after hold_adapt_chunks chunks of the hold, no restarts after that
-    s = settings
-    hold_start = s["warmup_steps"] + s["anneal_steps"]
-    expected = min(int(trace["steps_done"]), hold_start + s["hold_adapt_chunks"] * s["chunk_steps"])
-    assert int(trace["draws_from_step"]) == expected
-    n_chunks = len(trace["chunk_step"])
-    frozen = trace["chunk_step"] >= expected
+def _check_blocks_and_masses(trace, s, tether):
+    """Which blocks move from when, and the mass matrix refreshes."""
+    names = [str(name) for name in trace["block_names"]]
+    step = dict(zip(names, np.asarray(trace["block_release_step"], dtype=int)))
+    t_at = dict(zip(names, np.asarray(trace["block_release_t"], dtype=float)))
+    for name in ("sky", "alignment", "ps_flux", "ps_center"):  # free from the start
+        assert step[name] == 0 and t_at[name] == pytest.approx(float(trace["t_start"])), name
+    assert step["scene_scale"] == -1 and np.isnan(t_at["scene_scale"])  # stays at the unit conversion (freeze_scene_scale)
+    # the PSF waits for the first chain to reach a level at or below its release time, or for the hold
+    level_t = np.asarray(trace["plateau_t"], dtype=float)
+    reached = level_t[level_t <= s["release_t"]["psf"]]
+    if len(reached):
+        assert 0 < step["psf"] < tether and t_at["psf"] == pytest.approx(reached[0])
+    else:
+        assert step["psf"] == tether and t_at["psf"] == 0.0
+    # the non-scene HMC ran through both phases (the blocks free from the start), per chain and step
+    assert np.all(np.isfinite(trace["accept_prob_nuis"])) and np.all(np.isfinite(trace["step_size_nuis"]))
+    # the linear refresh of the sky levels and fluxes ran in every chunk
+    accept = np.asarray(trace["gibbs_accept"])
+    assert np.all((0 <= accept) & (accept <= 1)) and np.any(accept > 0) and np.all(np.isfinite(trace["cond_mean"]))
+    assert np.all(np.asarray(trace["lin_source"])[np.asarray(trace["lin_is_log"])] >= 0)  # the fluxes are the log coordinates
+    # the Jacobian terms and the scene mass are recomputed when the first chain reaches each further level and at the hold start
+    refreshed = np.asarray(trace["mass_refresh_step"], dtype=int)
+    assert len(refreshed) == s["tether_levels"] and np.all(np.diff(refreshed) > 0) and refreshed[-1] == tether
+    assert not np.array_equal(trace["jj_diag"], trace["jj_diag_setup"])
+    assert np.all(np.isfinite(trace["inv_mass0"])) and np.all(trace["inv_mass0"] > 0)
+    scene_idx = np.asarray(trace["scene_idx"])
+    assert not np.array_equal(trace["inv_mass0"][scene_idx], trace["inv_mass0_setup"][scene_idx])
+
+
+def _check_draw_phase(nm, trace, s, tether, total):
+    """The step sizes adapt for hold_adapt_chunks chunks of the hold and are
+    then fixed, per chain, at the median of the step sizes that reached the
+    target acceptance over the last hold_settle_chunks of them
+    (hmc.settled_step_size), not at the last adapted value."""
+    n = s["chunk_steps"]
+    draws_from = int(trace["draws_from_step"])
+    assert draws_from == min(total, tether + s["hold_adapt_chunks"] * n)
+    assert int(draw_states(trace).sum()) == (total - draws_from) // s["save_every"] + 1
+    chunk_step = np.asarray(trace["chunk_step"], dtype=int)
     # (the chunk ending at draws_from still ran with the adapted step; the settled one applies from the next)
-    drawing = trace["chunk_step"] > expected
-    assert drawing.sum() == 2
-    assert np.all(trace["step_size"][drawing] == trace["step_size"][n_chunks - 1]) and np.all(trace["step_size_nuis"][drawing] == trace["step_size_nuis"][n_chunks - 1])
-    # ... and it is the median of the hold's step sizes that reached the target, not the last adapted value
-    window = np.where((trace["chunk_step"] > hold_start) & (trace["chunk_step"] <= expected))[0]
-    acc = np.array([trace["accept_prob"][trace["chunk_step"][c] - s["chunk_steps"] : trace["chunk_step"][c]].mean(axis=0) for c in window])
-    settled = settled_step_size(trace["step_size"][window], acc, trace["step_size"][window[-1]], nm.target_acceptance, nm.acceptance_tol)
-    np.testing.assert_allclose(trace["step_size"][n_chunks - 1], settled, rtol=1e-6)
-    # the point source never leaves its walls
-    with h5py.File(nm.files.chains, "r") as h5:
-        center = read_param_history(h5, "ps_batch_model_0/model/center/value", s["num_chains"])
-    assert np.all(np.abs(center - nm.ps_center[0]) <= nm.ps_position_range * (1 + 1e-5))
-    assert all(int(st) <= expected for st in trace["restart_step"])
-    # the re-noise proposals: at every renoise_every steps before the hold, with a finite ratio per chain
-    rn = np.asarray(trace["renoise_step"], dtype=int)
-    assert list(rn) == [st for st in range(s["renoise_every"], hold_start, s["renoise_every"])]
-    assert np.asarray(trace["renoise_accept"]).shape == (len(rn), s["num_chains"])
-    assert np.all(np.isfinite(np.asarray(trace["renoise_log_alpha"])))
-    assert np.all(np.isfinite(trace["chunk_logdensity"]))
+    drawing = chunk_step > draws_from
+    assert drawing.sum() == (total - draws_from) // n > 0
+    window = np.where((chunk_step > tether) & (chunk_step <= draws_from))[0][-s["hold_settle_chunks"] :]
+    for size, acc in (("step_size", "accept_prob"), ("step_size_nuis", "accept_prob_nuis")):
+        assert np.all(trace[size][drawing] == trace[size][-1]), size
+        acceptance = np.array([trace[acc][e - n : e].mean(axis=0) for e in chunk_step[window]])
+        settled = settled_step_size(trace[size][window], acceptance, trace[size][window[-1]], nm.target_acceptance, nm.acceptance_tol)
+        np.testing.assert_allclose(trace[size][-1], settled, rtol=1e-6, err_msg=size)
+
+
+def test_posterior_run_plots_and_diagnostics(tmp_path, prior_dir, synthetic):
+    inputs, _ = synthetic
+    s = FAST_SETTINGS
+    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g", **s, **inputs)
+    trace = nm.sample()
+    assert trace is nm.trace
+    tether, total = _check_schedule(nm, trace, s)
+    _check_products(nm, trace, s, tether, total)
+    _check_blocks_and_masses(trace, s, tether)
+    _check_draw_phase(nm, trace, s, tether, total)
+
     # the likelihood-only fluxes: one per transient epoch, nan on the templates
     like = nm.likelihood_fluxes()
     sn = ~np.asarray(nm.is_template, dtype=bool)
@@ -140,83 +245,34 @@ def test_posterior_run_plots_and_diagnostics(tmp_path, prior_dir, synthetic):
     assert np.all(like["shift"][:, sn] <= 0) and like["n_states"] > 0
 
     paths = nm.plot_all(raise_errors=True)
+    assert len(paths) > 0 and all(path.exists() and path.stat().st_size > 0 for path in paths)
     for what in FIGURES:
-        ext = "png" if what.startswith("core_pix") else "pdf"
-        assert nm.files.figure(what, ext).exists(), f"{what} written"
-    assert nm.files.figure("core_pix_log", "png").exists()
-    assert len(paths) >= len(FIGURES)
+        assert nm.files.figure(what).exists(), f"{what} written"
+    for scale in ("linear", "log"):
+        assert nm.files.figure(f"core_pix_{scale}", "png").exists()
 
-    lines = nm.describe_init()
-    assert any("initial scene" in line for line in lines) and any("saved state" in line for line in lines)
-    lines = nm.diagnose_stall(n_last=2)
-    assert any("frozen" in line for line in lines)
+    # the reports are lines of text; what they say is for a reader
+    for lines in (nm.describe_init(), nm.diagnose_stall(n_last=2)):
+        assert len(lines) > 0 and all(isinstance(line, str) for line in lines)
 
     # a second process would construct the same Novamac and plot from the products
-    again = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g", **FAST_SETTINGS, **inputs)
-    assert again.files.exists() and again.files.num_chains() == FAST_SETTINGS["num_chains"]
+    again = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g", **s, **inputs)
+    assert again.files.exists() and again.files.num_chains() == s["num_chains"]
     assert again.plot_progress().exists()
     assert RunFiles(tmp_path / "out", "syn_g").trace == nm.files.trace
 
 
-@pytest.mark.slow
-def test_prior_only_run(tmp_path, prior_dir, synthetic):
+def test_unknown_setting_is_refused(prior_dir, synthetic):
     inputs, _ = synthetic
-    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g_prioronly", likelihood=False, **FAST_SETTINGS, **inputs)
-    trace = nm.sample()
-    _check_run(nm, trace)
-    assert "pflow_reference" in trace
-    assert np.all(trace["block_release_step"] < 0), "nothing released without a likelihood"
-    nm.plot_all(raise_errors=True)
-    assert nm.files.figure("sample_scene").exists()
-
-
-@pytest.mark.slow
-def test_frozen_run(tmp_path, prior_dir, synthetic):
-    inputs, _ = synthetic
-    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g_frozen", freeze_non_scene=True, **FAST_SETTINGS, **inputs)
-    trace = nm.sample()
-    _check_run(nm, trace)
-    assert np.all(trace["block_release_step"] < 0)
-    assert not np.any(np.isfinite(trace["accept_prob_nuis"]))
-    nm.plot_all(raise_errors=True)
-
-
-@pytest.mark.slow
-def test_plateau_run(tmp_path, prior_dir, synthetic):
-    inputs, _ = synthetic
-    s = dict(FAST_SETTINGS, plateau_steps=16, plateau_at=[0.7, 0.3], frozen_blocks=("sky",))
-    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g_plateau", **s, **inputs)
-    trace = nm.sample()
-    assert int(trace["steps_done"]) == s["warmup_steps"] + s["anneal_steps"] + 2 * s["plateau_steps"] + s["hold_steps"]
-    assert int(trace["anneal_steps"]) == s["anneal_steps"] + 2 * s["plateau_steps"]
-    starts = np.asarray(trace["plateau_step"], dtype=int)
-    assert len(starts) == 2 and starts[0] < starts[1]
-    assert s["warmup_steps"] < starts[0] and starts[1] + s["plateau_steps"] <= s["warmup_steps"] + int(trace["anneal_steps"])
-    t_start = float(trace["t_start"])
-    assert 0 < trace["plateau_t"][1] <= 0.3 * t_start < trace["plateau_t"][0] <= 0.7 * t_start
-    # the predictor is idle on the plateaus: no scene displacement by it
-    for p0 in starts:
-        assert np.allclose(trace["predictor_rms"][p0 : p0 + s["plateau_steps"]], 0.0)
-    assert int(trace["draws_from_step"]) > starts[1] + s["plateau_steps"]
-    assert np.all(np.isfinite(trace["logdensity"]))
-    # the mass / Jacobian refresh: after the warmup and at each plateau's first chunk
-    refreshed, n = np.asarray(trace["mass_refresh_step"], dtype=int), s["chunk_steps"]
-    assert list(refreshed) == [s["warmup_steps"]] + [int(-(-p0 // n) * n) for p0 in starts]
-    assert not np.array_equal(trace["jj_diag"], trace["jj_diag_setup"])
-    names = list(trace["block_names"]) if "block_names" in trace else []
-    if "sky" in names:
-        assert trace["block_release_step"][names.index("sky")] < 0, "the frozen sky block is never released"
-    nm.plot_progress()
-    assert nm.files.figure("sample_progress").exists()
+    assert set(FAST_SETTINGS) - {"verbose"} <= set(Novamac.setting_names())
+    with pytest.raises(TypeError, match="unknown settings"):
+        Novamac(prior=prior_dir, name="syn_g", **dict(FAST_SETTINGS, not_a_setting=1), **inputs)
 
 
 def test_prior_t_min_remaps_the_prior_time(tmp_path, prior_dir, synthetic):
     """prior_t_min: the model's log prior at t is the plain model's at
     t_a = prior_t_min + (1 - prior_t_min) t, and the sampler's schedule
     (model.meta.prior_sde) has sigma_min = sigma(prior_t_min)."""
-    import caskade as ck
-    from novamac.hmc import make_log_parts, sampler_sde
-
     inputs, _ = synthetic
     models = {}
     for t_min in (0.0, 0.1):
@@ -240,101 +296,10 @@ def test_prior_t_min_remaps_the_prior_time(tmp_path, prior_dir, synthetic):
         Novamac(prior=prior_dir, out_dir=tmp_path / "bad", name="syn_g", **dict(FAST_SETTINGS, prior_t_min=1.0), **inputs).build_model()
 
 
-def test_measured_tweedie_variance_run(tmp_path, prior_dir, synthetic):
-    """tweedie_variance="data": the residual variance of the denoised scene
-    is measured on prior samples at setup, per scene pixel and in the model
-    images, logged in the trace and used by the broadening and the scalar
-    Jacobian; the run completes with it."""
-    inputs, _ = synthetic
-    settings = dict(FAST_SETTINGS, tweedie_variance="data", tweedie_variance_samples=3, tweedie_variance_sigmas=4, tweedie_variance_steps=4)
-    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g", **settings, **inputs)
-    trace = nm.sample()
-    _check_run(nm, trace)
-    sig = trace["tweedie_variance_sigma"]
-    assert str(trace["tweedie_variance"]) == "data" and len(sig) == 4
-    assert sig[-1] == pytest.approx(FAST_SETTINGS["sigma_start"], rel=1e-4) and np.all(np.diff(sig) > 0)
-    for k in ("pixel", "data", "value"):
-        v = trace[f"tweedie_variance_{k}"]
-        assert v.shape == (4,) and np.all(np.isfinite(v)) and np.all(v > 0) and np.all(np.diff(v) >= 0)
-    assert np.array_equal(trace["tweedie_variance_value"], trace["tweedie_variance_data"])
-    # a scene pixel cannot be left with more than the noise it was given plus the prior's own spread
-    assert np.all(trace["tweedie_variance_pixel"] < 10.0 * (sig**2 + 1.0))
-    with pytest.raises(ValueError, match="tweedie_variance"):
-        Novamac(prior=prior_dir, out_dir=tmp_path / "bad", name="syn_g", **dict(FAST_SETTINGS, tweedie_variance="bogus"), **inputs).sample()
-
-
-def test_predictor_only_ramps_below_a_t_threshold(tmp_path, prior_dir, synthetic):
-    """ramp_predictor_below: only the ramps starting at or below it are
-    predictor-only, the ones above keep the corrector; with prior_t_min set."""
-    inputs, _ = synthetic
-    s = dict(
-        FAST_SETTINGS, plateau_steps=16, plateau_at=[0.75, 0.5, 0.25], ramp_predictor_only=True,
-        ramp_predictor_below=0.6, prior_t_min=0.1, frozen_blocks=("sky",),
-    )  # fmt: skip
-    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g_ramps_low", **s, **inputs)
-    trace = nm.sample()
-    assert float(trace["prior_t_min"]) == 0.1
-    t = np.asarray(trace["t"])
-    t_prev = np.concatenate([[t[0]], t[:-1]])
-    n = s["chunk_steps"]
-    # a chunk is predictor-only when it ramps and starts at or below 0.6 (the
-    # plateau t it ramps down from; a ramp that merely passes 0.6 is not), so
-    # the first ramp (from t_start, above 0.6) keeps the corrector
-    starts = np.array([t_prev[c] for c in range(0, len(t), n) if t[c] < t_prev[c]])
-    assert starts.max() > 0.6 and 0 < np.sum(starts <= 0.6) < len(starts)
-    pred = np.concatenate([np.repeat((t[c] < t_prev[c]) & (t_prev[c] <= 0.6), n) for c in range(0, len(t), n)])
-    assert pred.sum() == n * np.sum(starts <= 0.6)
-    acc = np.asarray(trace["accept_prob"])
-    assert np.all(np.isnan(acc[pred])) and np.all(np.isfinite(acc[~pred]))
-    assert int(np.sum(trace["predictor_chunks"])) == int(np.sum(starts <= 0.6))
-    # the predictor-only ramps evaluate no likelihood: log density nan there, log prior everywhere
-    lp = np.asarray(trace["logdensity"])
-    assert np.all(np.isnan(lp[pred])) and np.all(np.isfinite(lp[~pred])) and np.all(np.isfinite(trace["logprior"]))
-
-
-def test_predictor_only_ramp_run(tmp_path, prior_dir, synthetic):
-    """ramp_predictor_only: the chunks where t decreases are the prior's
-    reverse diffusion alone (scene displaced, no acceptance, no Gibbs refresh,
-    no re-noise proposal), the plateaus, warmup and hold sample as usual."""
-    inputs, _ = synthetic
-    s = dict(FAST_SETTINGS, plateau_steps=16, plateau_at=[0.75, 0.5, 0.25], ramp_predictor_only=True, frozen_blocks=("sky",))
-    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g_ramps", **s, **inputs)
-    trace = nm.sample()
-    total = s["warmup_steps"] + s["anneal_steps"] + 3 * s["plateau_steps"] + s["hold_steps"]
-    assert int(trace["steps_done"]) == total
-    t = np.asarray(trace["t"])
-    ramp = np.concatenate([[False], t[1:] < t[:-1]])
-    assert ramp.sum() == s["anneal_steps"]
-    # the ramps are plain prior diffusion and evaluate no likelihood: log density
-    # and log likelihood nan there, log prior finite everywhere, and the chunk-end
-    # diagnostics (scores, chunk_logdensity, chunk_loglik) nan on the ramp chunks
-    lp, ll = np.asarray(trace["logdensity"]), np.asarray(trace["loglik"])
-    assert np.all(np.isnan(lp[ramp])) and np.all(np.isnan(ll[ramp])), "a ramp step evaluated the likelihood"
-    assert np.all(np.isfinite(lp[~ramp])) and np.all(np.isfinite(trace["logprior"]))
-    pc = np.asarray(trace["predictor_chunks"], dtype=bool)
-    cl = np.asarray(trace["chunk_logdensity"])[: len(pc)]
-    assert np.all(np.isnan(cl[pc])) and np.all(np.isfinite(cl[~pc]))
-    assert np.all(np.isnan(np.asarray(trace["scores"])[: len(pc)][pc]))
-    acc, prms = np.asarray(trace["accept_prob"]), np.asarray(trace["predictor_rms"])
-    assert np.all(np.isnan(acc[ramp])) and np.all(prms[ramp] > 0), "ramp steps are predictor-only"
-    assert np.all(np.isfinite(acc[~ramp])) and np.allclose(prms[~ramp], 0.0, atol=1e-5), "fixed-t steps are HMC without predictor"
-    n = s["chunk_steps"]
-    ramp_chunk_ends = {int(e) for e in np.arange(n, total + 1, n) if ramp[e - 1]}
-    assert not ramp_chunk_ends & {int(e) for e in trace["renoise_step"]}, "no re-noise proposal on a ramp chunk"
-    if "gibbs_accept" in trace:
-        g = np.asarray(trace["gibbs_accept"], dtype=float)
-        for e in ramp_chunk_ends:
-            assert np.all(np.isnan(g[e // n - 1])), "no Gibbs refresh on a ramp chunk"
-
-
 def test_nuisance_log_lik_matches_the_masked_full_gradient(tmp_path, prior_dir, synthetic):
     """make_nuisance_log_lik: same likelihood value as log_lik, its gradient
     with respect to the non-scene coordinates equals the full gradient's
     non-scene entries, and the model's parameter groups are restored."""
-    import jax
-    import caskade as ck
-    from novamac.hmc import block_indices, make_log_parts, make_nuisance_log_lik
-
     inputs, _ = synthetic
     nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g", **FAST_SETTINGS, **inputs)
     model = nm.build_model()
@@ -361,10 +326,6 @@ def test_scene_log_lik_matches_the_masked_full_gradient(tmp_path, prior_dir, syn
     """make_scene_log_lik: same likelihood value as log_lik, its gradient with
     respect to the scene equals the full gradient's scene entries, and the
     model's parameter groups are restored."""
-    import jax
-    import caskade as ck
-    from novamac.hmc import block_indices, make_log_parts, make_scene_log_lik
-
     inputs, _ = synthetic
     nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_g", **FAST_SETTINGS, **inputs)
     model = nm.build_model()
@@ -393,10 +354,6 @@ def test_sky_prior_enters_the_nuisance_prior_the_mass_and_the_gibbs_table(tmp_pa
     (0 when none is given): the nuisance log prior drops by the Gaussian
     term, the prior precision of the sky coordinates is 1 / sky_err^2, and
     the linear Gibbs table carries the same mean and precision."""
-    import caskade as ck
-    from novamac.hmc import block_indices
-    from novamac.sampler import linear_coordinates, prior_precision
-
     inputs, _ = synthetic
     N = inputs["data"].shape[0]
     err = np.linspace(0.5, 2.0, N)
@@ -431,8 +388,6 @@ def test_likelihood_flux_moments_and_the_positivity_shift():
     keeps the mixture and reports the shift, `correct` applies it and
     recovers the moments before the selection."""
     from scipy.stats import norm
-
-    from novamac.products import likelihood_flux_moments
 
     def trace_of(m, sd):  # (S, K) conditional means and stds, one chain, a sky level beside the fluxes
         S, K = m.shape

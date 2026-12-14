@@ -221,8 +221,8 @@ def build_likelihood(
         # midpoint: the scene grid already has the resolution of the upsampled
         # render (scene pixel = data pixel / psf_upsample), so Simpson's 3x3
         # sub-sampling of every rendered pixel (4x the samples, a convolution
-        # to combine them) only reproduces the bilinear interpolant: on a
-        # mock rendered with Simpson the difference is < 0.01 sigma per pixel.
+        # to combine them) only reproduces the bilinear interpolant (the two
+        # differ by < 0.01 sigma per pixel on Rubin-like data).
         # The samples go through a gather whose backward is a scatter-add into
         # the scene, the likelihood gradient's largest cost.
         sampling_mode="midpoint",
@@ -323,8 +323,8 @@ def build_likelihood(
     if noise_floor is not None:
         noise_floor = np.broadcast_to(np.asarray(noise_floor, dtype=float), (N,))
         noise_gain = np.broadcast_to(np.asarray(noise_gain, dtype=float), (N,))
-        if not (np.all(np.isfinite(noise_floor)) and np.all(np.isfinite(noise_gain)) and np.all(noise_gain > 0)):
-            raise ValueError("noise_floor must be finite and noise_gain finite and positive")
+        if not (np.all(np.isfinite(noise_floor)) and np.all(np.isfinite(noise_gain)) and np.all(noise_gain >= 0)):
+            raise ValueError("noise_floor must be finite and noise_gain finite and not negative")
         n_pix = int(np.prod(np.shape(data[0])))
         bad = np.asarray(mask, dtype=bool).reshape(N, -1) | ~np.isfinite(var).reshape(N, -1) | (np.asarray(var).reshape(N, -1) <= 0)
         ref = np.where(bad, 1.0, np.asarray(var, dtype=float).reshape(N, -1)).ravel()
@@ -342,9 +342,9 @@ def build_likelihood(
         images, ignoring masked pixels.
 
         `extra_var` is added to the per-pixel variance. It is either a scalar
-        or an array matching the flattened data, and is how an annealing
-        scheme broadens the likelihood (e.g. sigma_t^2 * diag(J J^T) for a
-        diffusion prior at noise level sigma_t).
+        or an array matching the flattened data, and is how the sampler
+        softens the likelihood while the scene is still loosely tied to the
+        prior (rho^2 * diag(J J^T) at noise level rho, see tether.py).
 
         With a noise model (noise_floor, noise_gain) the variance is
         floor + gain * max(model, 0) + extra_var and the Gaussian's

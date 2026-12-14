@@ -31,7 +31,7 @@ offsets of that image's pixels, of the smoothed kernel squared
 (sampled_kernels_sq). G depends on the PSFs, the weights (masks, coverage)
 and the WCS only, so it is built once (one resampler adjoint and one FFT per
 image); both diagonals are then functions of the squared intensities alone and
-cost one FFT per image to refresh. Validation (2026-11): on the synthetic
+cost one FFT per image to refresh. Accuracy: on the synthetic
 test cutouts (1x upsampling, Rd 1.2 px, pure shifts) the curvature matches
 exact single-pixel Gauss-Newton probes to 0.5% away from the scene's edge
 (where the renderer's treatment of PSF spill off the scene is not modelled),

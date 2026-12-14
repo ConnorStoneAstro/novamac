@@ -3,7 +3,7 @@ Synthetic inputs for tests and for trying the package without data: a
 random (untrained) host prior checkpoint in novamac's format, and a set of
 cutouts generated with novamac's own forward model so that the data are
 model-consistent. The prior's samples mean nothing; it exercises the code
-paths (energy, score, Tweedie, offset calibration, pflow reference) only.
+paths (energy, score, Hessian-vector products, sampling, offset calibration) only.
 
     from novamac.testing import make_random_prior, make_synthetic_inputs
     prior_dir = make_random_prior("/tmp/prior")

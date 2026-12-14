@@ -1,12 +1,12 @@
 """
 The Novamac class: one transient scene (one band), its data, the model
-built from it, the annealed HMC sampler that draws from the posterior, and
-the diagnostics and plots that read the sampler's products.
+built from it, the sampler that draws from the posterior, and the
+diagnostics and plots that read the sampler's products.
 
-    nm = Novamac(data=..., weight=..., mask=..., is_template=..., crpix=..., crtan=...,
+    nm = Novamac(data=..., variance=..., mask=..., is_template=..., crpix=..., crtan=...,
                  crval=..., CD=..., psf_n=..., psf_Rd=..., psf_q=..., psf_PA=...,
-                 zeropoint=27.5, ps_center=[[x, y]], prior="path/to/prior/final",
-                 out_dir="fits/01234567", name="01234567_g", num_chains=4)
+                 zeropoint=27.5, ps_center=[[x, y]], sky=..., sky_err=...,
+                 prior="path/to/prior/final", out_dir="fits/01234567", name="01234567_g")
     nm.sample()
     nm.plot_all()
 
@@ -15,50 +15,34 @@ preparation (cutting cutouts, reading WCS and PSF calibrations, units) stays
 outside the package. Optional inputs are estimated from the data when not
 given: the initial scene (a drizzled stack of the template visits, see
 init_scene.py), the per-image sky (border median) and the initial
-point-source fluxes (aperture photometry of the data minus the initial
-scene). Every sampler setting is a class attribute with a documented
-default; pass any of them as keywords to override per instance, or set
-them on the class to change the default for every instance.
+point-source fluxes (difference photometry against that stack). Every
+sampler setting is a class attribute with a documented default; pass any of
+them as keywords to override per instance, or set them on the class to
+change the default for every instance.
 
-Schedule (see hmc.py for the method)
-------------------------------------
-  warmup   warmup_steps at t_start       HMC only; finds the step size
-  anneal   anneal_steps, t: t_start -> 0  per step: Heun predictor of the
-                                          scene's reverse diffusion (prior score
-                                          only), then one HMC corrector
-                                          transition at the new t (likelihood)
-  plateau  plateau_steps at each t in plateau_at * t_start, inside the anneal
-                                          (off when plateau_steps = 0): the predictor
-                                          is idle and the HMC correctors run at a
-                                          fixed temperature, time for the chain to
-                                          settle before the anneal continues
-                                          (ramp_predictor_only: the ramps between
-                                          plateaus are the predictor alone, the
-                                          prior's reverse diffusion of the scene
-                                          with nothing else moving, and the
-                                          plateaus do all the posterior sampling;
-                                          ramp_predictor_below limits that to the
-                                          ramps starting at or below that t)
-  hold     hold_steps at t = 0            HMC only at the true posterior; the
-                                          step sizes adapt for hold_adapt_chunks
-                                          more chunks, then every kernel is fixed
-                                          (each chain's step at the median of
-                                          those that reached the target over the
-                                          last hold_settle_chunks chunks) and
-                                          the saved states are the draws
+The run (see tether.py for the method)
+--------------------------------------
+  tether   every chain starts at the initial scene and goes down a ladder of
+           noise levels rho, each at its own pace (pace.py): at a level it
+           runs tether cycles until its log likelihood has stopped rising,
+           then its prior-side scene z is taken to the next level by the
+           prior's reverse diffusion. A level lasts at most its entry of
+           tether_cycles.
+  hold     hold_steps of plain HMC on the posterior, L(x) times the prior at
+           its smallest noise level, started from z taken to that level. The
+           step sizes adapt for hold_adapt_chunks chunks, then every kernel
+           is fixed and the saved states are the posterior draws.
 
-Mass matrix: fixed in shape, inv_mass(t) = inv_mass0 + mass_sigma_fraction *
-sigma(t)^2 on the scene, with inv_mass0 a Gauss-Newton estimate of the t = 0
-posterior variance made at setup (analytic on the scene, jacobian.py; probed
-on the other blocks) and refreshed at the end of the warmup and at the start
-of every plateau (mass_refresh) from the chains' denoised scenes, together
-with the Jacobian diagonal of the likelihood broadening. Nothing else about it is learned from the chain. The step size is adapted per chain every chunk_steps (x0.7 / x1.2,
-faster during warmup) and is the one thing to watch: a collapsing step size
-means some direction is badly preconditioned or the target is misbehaving.
-
-Only the scene is sampled from the start; every other block is frozen at its
-initial estimate until the diffusion time in release_t (the transient flux
-can be released once the data constrain it, see release_latest_t).
+Throughout, the scene and the non-scene parameters (sky levels, point source
+fluxes, alignment, PSF, source position) move in separate HMC transitions
+with their own step sizes, and once per chunk the sky levels and fluxes are
+redrawn from their exact conditional (hmc.make_linear_gibbs_fn). The mass
+matrices are diagonal Gauss-Newton estimates (sampler.setup_inverse_mass,
+jacobian.SceneJacobian), set when a chain arrives at a level and at the
+hold start; nothing about them is learned from the chain. The step size is
+adapted per chain every chunk_steps and is the one thing to watch: a
+collapsing step size means some direction is badly preconditioned or the
+target is misbehaving.
 
 Products: see products.py. The plots and diagnostics work off those files,
 so a run can be sampled in one job and plotted in another by constructing
@@ -67,7 +51,6 @@ the same Novamac again.
 
 import json
 import traceback
-from pathlib import Path
 
 import caskade as ck
 import jax
@@ -81,28 +64,20 @@ from .build_prior import build_prior, training_floor
 from .hmc import (
     SCORE_FIELDS,
     adapt_step_size,
-    settled_step_size,
     block_indices,
-    make_block_curvature_fn,
-    make_broadening_fn,
-    make_chunk_runner,
-    make_predictor_runner,
+    make_hold_runner,
     make_linear_gibbs_fn,
     make_log_parts,
-    make_jacobian_factor_fn,
-    make_log_variance_fn,
     make_nuisance_log_lik,
-    make_scene_log_lik,
     make_nuisance_log_prior,
-    sampler_sde,
-    make_renoise_fn,
+    make_scene_log_lik,
     make_score_fn,
     make_sigma_fn,
     make_target,
-    release_inverse_mass,
+    sampler_sde,
+    settled_step_size,
 )
 from .host_prior import Prior, load_prior
-from .jacobian import SceneJacobian
 from .init_scene import (
     aperture_fluxes,
     border_sky,
@@ -111,30 +86,32 @@ from .init_scene import (
     difference_fluxes,
     prepare_initial_scene,
 )
-from .psf import fit_moffat_psfs
+from .jacobian import SceneJacobian
+from .pace import LevelPacer, _robust_sigma
 from .products import RunFiles, likelihood_flux_moments
+from .psf import fit_moffat_psfs
 from .sampler import (
-    accept_copy,
-    build_schedule,
     calibrate_prior_offset,
     calibrate_tweedie_variance,
-    find_initial_step_size,
     flat_data_weight,
     linear_coordinates,
     parameter_blocks,
-    plateau_lengths,
-    ramp_chunks,
     save_chain_states,
     setup_inverse_mass,
     start_time,
     write_trace,
-    lagging_chains,
+)
+from .tether import (
+    TETHER_TRACE,
+    make_lower_fn,
+    make_tether_runner,
+    tether_levels,
+    tether_scene_inverse_mass,
+    tether_tie_width,
 )
 from .utils import Timer, enable_console_logging, fit_noise_model, log, save_json
 
-NATIVE_PRIOR_PIXEL_ARCSEC = (
-    0.2  # the Rubin pixel the host priors are trained on, unless the prior's config says otherwise
-)
+NATIVE_PRIOR_PIXEL_ARCSEC = 0.2  # the pixel of a host prior whose config does not give one (the Rubin pixel)
 
 
 class Novamac:
@@ -144,340 +121,164 @@ class Novamac:
     # keyword to the constructor)
     #####################################################################
     seed = 42
-    num_chains = 4
-    num_integration_steps = 8  # leapfrog steps per HMC transition on the scene
+    # Chains run in parallel on one device and are independent. 16 is enough to
+    # tell a chain that has settled in a worse place from the population (the
+    # self-pacing and the end-of-run check both compare a chain with the others).
+    num_chains = 16
+    num_integration_steps = 8  # leapfrog steps of a scene transition (the tether's joint move, the hold's scene move)
+    nuisance_integration_steps = 8  # leapfrog steps of a non-scene transition
 
-    # Prior noise level sigma(t) at which the schedule starts (the warmup
-    # target). None means t = 1, i.e. sigma_max: full prior noise. That works
-    # with the Tweedie-denoised likelihood (the data see the denoised scene,
-    # so the noisy pixels cost nothing); with the likelihood on the noisy
-    # scene itself a start above sigma ~ 2 froze the chains (pixels many
-    # e-folds from the data, a doubly exponential penalty as t decreases).
-    sigma_start = None
-    warmup_steps = 512  # at t = t_start, HMC only (the chains look settled by then)
-    anneal_steps = 640  # t from t_start down to 0 (plateaus excluded): five predictor-only ramps of 128
-    # fraction(s) of t_start at which the anneal pauses (when plateau_steps > 0):
-    # a number or a sequence; the default is four evenly spaced pauses. Few,
-    # long plateaus: the predictor-only ramps break the scene's fit to the
-    # data, and the plateaus' HMC heals it fast (a descent to the nearby good
-    # region, then exploration), so the steps go to the plateaus rather than
-    # to a gentler anneal.
-    plateau_at = (0.8, 0.6, 0.4, 0.2)
-    # steps at each fixed t inside the anneal: one number for every plateau, or
-    # one per plateau in anneal order (highest t first). The default halves
-    # the two hottest plateaus: on four Rubin-like mocks (2026-11) that left
-    # the fluxes and the hold unchanged against four plateaus of 1024, the
-    # third plateau making up what the first two leave undone, for 15% less
-    # run time. The anneal phase is anneal_steps + the plateaus' total long.
-    plateau_steps = (512, 512, 1024, 1024)
-    hold_steps = 1536  # at t = 0: HMC at the true posterior; hold_adapt_chunks of adaptation, then 512 steps of draws
-    # The step sizes keep adapting for this many chunks of the hold (the cut at
-    # the hold start is a guess) and are then frozen, chain restarts stop, and
-    # the states saved from then on (trace "draws_from_step") are the posterior
-    # draws: a state-dependent adaptation or restart during collection would
-    # break the fixed-kernel stationarity the draws rely on.
-    # 32 chunks = 1024 steps, as long as the last plateaus: the hold starts from the
-    # scene the last ramp broke and heals it over a few hundred steps; frozen
-    # after 4 chunks the step size was the easy region's and the acceptance
-    # collapsed once the chains reached the stiff posterior, and 16 chunks
-    # still left a drift across the first draws.
-    hold_adapt_chunks = 32
-    # The step size the draws use is not the one the adaptation happens to hold
-    # when it stops but, per chain, the median of the step sizes that reached the
-    # target acceptance over the last hold_settle_chunks chunks (hmc.settled_step_size).
-    # The adaptation alternates between a step that works and one step_up larger
-    # that does not, and 60% of the chains end on a raise: on 32 Rubin-like mocks
-    # (2026-11) 4 of 512 chains were fixed at a step past their stability edge and
-    # accepted nothing through all the draws, and 28 of the 29 chains with a draw
-    # acceptance below 0.4 had been raised on the last update.
-    hold_settle_chunks = 16
-    # The anneal acceptance is inflated by the predictor (each corrector starts
-    # from a slightly displaced state, so its proposals tend to go uphill), which
-    # lets the step size grow past what plain HMC at t = 0 can use. The step size
-    # is cut by this factor once when the hold starts, instead of waiting for the
-    # adaptation to walk it down at step_down per chunk.
+    # The ladder: tether_levels values of rho (the prior's noise level, in ln I)
+    # spaced geometrically from tether_rho_start down to tether_rho_end (None:
+    # the prior's smallest noise level). The top has to be far above the
+    # prior's data scale, where the prior is smooth and every chain can reach
+    # any kind of scene; the bottom is where the tie is tight enough for the
+    # hold to take over, and need not be the prior's smallest level (the hold
+    # starts from z taken the rest of the way by the reverse diffusion).
+    tether_rho_start = 50.0
+    tether_rho_end = 0.14745
+    tether_levels = 8
+    # The most cycles a chain may spend at each level: one number, or one per
+    # level (multiples of chunk_steps). The chains leave a level when their log
+    # likelihood has stopped rising, usually long before this; the last level,
+    # where the scene's detail is fitted, gets twice the room.
+    tether_cycles = (512, 512, 512, 512, 512, 512, 512, 1024)
+    tether_lower_steps = 32  # Heun steps of the prior's reverse diffusion that take z from one level to the next
+    # Self-pacing (pace.LevelPacer). A block is one chunk of cycles.
+    # tether_pace_blocks: the window in which a chain's log likelihood must
+    # have stopped rising (its two halves are compared). tether_pace_sigma: a
+    # settled chain further than this many robust standard deviations below the
+    # other chains at its level is marked when it goes down, and a chain that
+    # far below the others over the draws is marked at the end of the run
+    # (trace "pace_let_through", "chain_clipped"). Nothing is done to a marked
+    # chain: its states are in the products for whoever reads them to judge.
+    tether_pace_blocks = 4
+    tether_pace_sigma = 6.0
+    # The tie's mean shift (tether.py) needs the true per-pixel variance of a
+    # clean scene given a noisy one: measured at setup on this many samples of
+    # the prior at this many noise levels (sampler.calibrate_tweedie_variance).
+    tether_shift_samples = 16
+    tether_shift_sigmas = 12
+    tether_rewarm_chunks = 8  # chunks of fast step size adaptation at the start of the run and of the hold
+
+    # The hold: plain HMC on the posterior. The step sizes keep adapting for
+    # hold_adapt_chunks chunks and are then frozen, and the states saved from
+    # then on (trace "draws_from_step") are the posterior draws: an adaptation
+    # that depends on the state would break the fixed-kernel stationarity the
+    # draws rely on. The default leaves hold_steps / 2 steps of draws.
+    hold_steps = 768
+    hold_adapt_chunks = 16
+    # The step size the draws use is, per chain, the median of the step sizes
+    # that reached the target acceptance over the last hold_settle_chunks
+    # chunks of the adaptation (hmc.settled_step_size), not the value the
+    # adaptation holds when it stops: the adaptation alternates between a step
+    # that works and one step_up larger that does not, so the last value is
+    # often past the chain's stability edge, and a chain fixed there accepts
+    # nothing for the rest of the run.
+    hold_settle_chunks = 8
+    hold_initial_step_size = 0.1  # the hold's scene step size before its adaptation (a different kernel from the tether's)
+    # The non-scene step size is cut by this factor once when the hold starts,
+    # where the target changes (plain likelihood, every block released),
+    # instead of waiting for the adaptation to walk it down ...
     hold_step_factor = 0.8
-    # Likewise when a block is released: the step size the scene-only anneal has
-    # grown to is far too large for the new, stiffer coordinates, and waiting for
-    # the adaptation means chunks at zero acceptance. The (non-scene) step size
-    # is cut by this factor per block released.
+    # ... and by this factor for a chain that reaches the level at which a
+    # block is released: the new coordinates are stiffer than the ones the step
+    # size was adapted on. The adaptation then runs at its fast rates for
+    # rewarm_chunks chunks.
     release_step_factor = 0.9
-    chunk_steps = 32  # step size adaptation period; also the jitted unit of work
-    save_every = 128  # model state written to disk every save_every steps (multiple of chunk_steps)
+    rewarm_chunks = 4
+    chunk_steps = 32  # the jitted unit of work: step size adaptation period, linear refresh period, one block of the pacing
+    save_every = 64  # model state written to disk every save_every steps (a multiple of chunk_steps)
 
-    # Predictor on/off (corrector-only annealing when False: HMC alone tracks the
-    # moving target), and its noise: fraction of the reverse-SDE noise (1 =
-    # reverse SDE, 0 = probability-flow ODE); the drift is scaled accordingly.
-    # Keep it on: without it the corrector cannot follow sigma_t down the anneal
-    # (log density -1e7 and zero acceptance within a few chunks of each t step),
-    # and the re-noise proposal only rescues the chains while t > 0.5.
-    predictor = True
-    predictor_noise = 1.0
-    # Anneal ramps as plain prior diffusion: on a chunk where t decreases at
-    # every step only the predictor runs (no corrector, no non-scene step, no
-    # Gibbs refresh, no re-noise, no step size adaptation), so the chain hops
-    # from one noise level to the next under the prior alone and the likelihood
-    # acts only on the plateaus and the hold. Needs plateaus, and the warmup,
-    # every ramp segment and every plateau must be whole chunks
-    # (sampler.ramp_chunks); the default schedule is plateaus of 512, 512, 1024 and 1024 with
-    # anneal_steps 640 (ramps of 128 steps).
-    ramp_predictor_only = True
-    # ... and only on the ramps that start at t <= ramp_predictor_below (the
-    # plateau t they ramp down from); the ramps above keep the corrector. At
-    # large sigma an eta = 1 predictor hop throws a bright-host scene far from
-    # the data and a short plateau does not recover it; the default's long
-    # plateaus do, so every ramp is predictor-only. 1 = every ramp.
-    ramp_predictor_below = 1.0
-    # Every renoise_every steps (a multiple of chunk_steps) each chain is
-    # proposed a fresh noise realisation of its scene: the Tweedie estimate of
-    # the clean scene noised back up to sigma_t (plus the denoiser's residual
-    # scatter, which makes it a Gibbs move for a Gaussian prior), accepted by
-    # the exact Metropolis ratio (hmc.make_renoise_fn). Gives a chain that
-    # started on a bad noise realisation a way out early on. Warmup and anneal
-    # only (not in the hold, where sigma_t is sigma_min and the Tweedie shift is off).
-    renoise_scene = True
-    renoise_every = 256
-
-    # Mass matrix: inv_mass(t) = inv_mass0 + mass_sigma_fraction * sigma(t)^2 on
-    # the scene. 0.5 is the width the product of two factors each convolved to
-    # width sigma_t has in the delta-function limit; the diagonal likelihood
-    # broadening makes the actual target somewhat narrower, which only costs a
-    # smaller step size while sigma_t is large.
+    # The hold's inverse mass on a scene pixel is its Gauss-Newton variance,
+    # 1 / (likelihood curvature + 1 / sigma_min^2), plus this fraction of
+    # sigma_min^2: a floor, so that a pixel the data pin down hard still moves
+    # on the scale of the prior's smallest noise level.
     mass_sigma_fraction = 0.5
-    # Refreshes of inv_mass0's scene part and of diag(JJ^T) (the likelihood
-    # broadening) from the chains' denoised scenes: at the end of the warmup
-    # and at the start of every plateau (False: never). The setup values
-    # describe the blurred initial stack, whose cores are far fainter than the
-    # sharp scene the chains settle on (diag(JJ^T) rises 16-130x at a bright
-    # core). Shared by the chains, from the per-pixel median over chains of
-    # the squared intensity so that one chain's spike does not set it, and
-    # only where the target changes anyway: the broadening scales with the
-    # squared intensity and carries no log-determinant, so per-chain updates
-    # every chunk can ratchet a region brighter (and were unstable).
-    mass_refresh = True
 
-    # Diffusion time at which each parameter block is released (frozen at its
-    # initial value while t is above this). The scene is always free. While the
-    # scene is noisy the broadened likelihood says nothing about these blocks, so
-    # sampling them early only lets them wander under their priors; the log flux
-    # in particular would then face an exp-shaped cliff when the likelihood
-    # sharpens. None = never frozen (free from the start).
-    # The scene scale starts at the unit conversion (scene_scale0) and is
-    # sampled with the other non-scene parameters under its soft log-uniform
-    # prior: the model renders scale * I and the prior sees I, so a free scale
-    # lets a global brightness offset between the data and the prior's
-    # expectation be absorbed by one coordinate instead of by every scene
-    # pixel. freeze_scene_scale keeps it at the unit conversion. It is always
-    # frozen in the prior-only and frozen test modes, where nothing constrains it.
-    freeze_scene_scale = True
-    # Blocks (by name, see sampler.BLOCK_NAMES) never released whatever
-    # release_t says: they stay at their initial values, e.g. ("sky",) to keep
-    # the sky levels handed to the constructor.
-    frozen_blocks = ()
+    # Parameter blocks (sampler.BLOCK_NAMES). A block is frozen at its initial
+    # values while a chain's level is above the diffusion time in release_t (1:
+    # free from the start). The PSF is released last, once the scene is nearly
+    # clean (noise level about 0.25 in ln I): 0.17 is the last level of the
+    # default ladder on a prior with sigma in [0.05, 470]. On a prior with a
+    # different noise range, set it to the diffusion time of the level wanted.
     release_t = {
-        "scene_scale": 1,  # the scene's overall scale factor: free from the start (if not frozen)
+        "scene_scale": 1,
         "sky": 1,
         "alignment": 1,  # per-image crtan
         "ps_flux": 1,
         "ps_center": 1,
-        "psf": 1,
+        "psf": 0.17,
     }
-    # Blocks listed here are not released at release_t unconditionally: from
-    # release_t on, their curvature is probed every release_probe_every chunks and
-    # they are released once the median curvature-based variance (over the
-    # coordinates the likelihood constrains) has dropped below release_mass_ratio
-    # times the prior-width variance, i.e. once the data constrain the block
-    # clearly better than the prior does. At release_latest_t they are released anyway.
-    release_latest_t = {}
-    release_mass_ratio = 0.25
-    release_probe_every = 8  # chunks between curvature probes (each probe costs a few HVPs)
-    # Once per chunk the sky levels and point source fluxes are redrawn from their
-    # exact conditional given everything else (hmc.make_linear_gibbs_fn): the
-    # model is linear in them, so this is a weighted least-squares solve per
-    # image and an exact Metropolis-Hastings move. Only coordinates that have been
-    # released take part. The proposal's mean and covariance (the likelihood's
-    # conditional of the physical values, before the prior and the positivity
-    # constraint) are stored per chunk.
+    # The scene scale is the unit conversion between the prior's scene and the
+    # data (scene_scale0). Free, it would let one coordinate absorb a global
+    # brightness offset between the data and the prior's expectation; it is
+    # degenerate with the scene's level, so it stays at the unit conversion.
+    freeze_scene_scale = True
+    # Blocks (by name) never released whatever release_t says: they stay at
+    # their initial values, e.g. ("psf",) to keep the PSF handed to the constructor.
+    frozen_blocks = ()
+    # Once per chunk the sky levels and point source fluxes are redrawn from
+    # their exact conditional given everything else (hmc.make_linear_gibbs_fn):
+    # the model is linear in them, so this is a weighted least-squares solve
+    # per image. Only released coordinates take part. The conditional's mean
+    # and covariance (the likelihood's alone, before the prior and the
+    # positivity of the flux) are stored per chunk: they are the
+    # likelihood-only fluxes of products.likelihood_flux_moments.
     linear_gibbs = True
-    # Where the likelihood takes the variance of a data pixel from. "plane":
-    # the given weight / variance plane, as fixed weights. "model": the noise
-    # model floor + gain x max(model image, 0) per image
-    # (build_likelihood), for data that hold the sky (the sky model then
-    # carries it: give `sky`, the pipeline's sky estimate, and `sky_err`). A
-    # pipeline variance plane is built from the pixel values, so it is
-    # correlated with each pixel's own noise and biases a fit that uses it as
-    # fixed weights; the model's variance is not. floor (read noise and dark
-    # current) and gain (data units per electron) are the inputs noise_floor
-    # and noise_gain, or are fitted per image from the variance plane against
-    # the data (utils.fit_noise_model). The plane still marks the bad pixels
-    # and serves the setup (initial values, mass, curvature estimates).
-    variance_model = "plane"
-    # Blocked HMC: each step is predictor -> HMC on the scene -> HMC on the
-    # released non-scene blocks (alignment, PSF, centres, fluxes, sky, scale)
-    # with the scene held fixed, with its own step size, leapfrog count and
-    # acceptance (hmc.make_chunk_runner, log_prior_nuisance). One shared step
-    # size starved those blocks: the scene's coupled curvature pins it near
-    # 1e-3, and with the Gauss-Newton mass every coordinate then moves ~eps * L
-    # of its posterior width per transition.
-    nuisance_hmc = True
-    nuisance_integration_steps = 8
-    # The non-scene sub-step's likelihood gradient is taken with respect to
-    # the non-scene coordinates only (hmc.make_nuisance_log_lik), so the
-    # renderer's adjoint into the 16k scene pixels is not computed and
-    # discarded nuisance_integration_steps times per step. True restores
-    # the full-vector gradient masked afterwards (same numbers, slower).
-    nuisance_full_gradient = False
-    # Likewise the scene step, which only ever moves the scene while the
-    # non-scene sub-step exists, differentiates the likelihood with respect to
-    # the scene coordinates only (hmc.make_scene_log_lik): the PSF and
-    # alignment adjoints are not rendered to be masked away. True takes the
-    # full gradient.
-    scene_full_gradient = False
-    # Chunks over which t is constant (the hold, the plateaus) run without the
-    # predictor and reuse the prior's value and score across the non-scene
-    # move for the corrector's initial evaluation (hmc.make_chunk_runner,
-    # reuse_prior): the scene has not moved, so only the likelihood is
-    # rendered; in the ramps the predictor's first Heun stage reuses the
-    # score the corrector ended on. Exact; False re-evaluates (for A/B tests).
-    reuse_prior_score = True
+    # Where the likelihood takes the variance of a data pixel from. "model":
+    # the noise model floor + gain x max(model image, 0) per image
+    # (build_likelihood). A pipeline variance plane is built from the pixel
+    # values, so it is correlated with each pixel's own noise, and a fit that
+    # uses it as fixed weights is biased faint; the model's variance is not.
+    # floor (read noise and dark current, data units^2) and gain (data units
+    # per electron) are the inputs noise_floor and noise_gain, or are fitted
+    # per image as a straight line of the variance plane against the data
+    # (utils.fit_noise_model). The data should then hold the sky, with `sky`
+    # the pipeline's sky estimate and `sky_err` its uncertainty: the sky model
+    # carries the sky and its variance. For sky-subtracted data the fitted
+    # floor absorbs the sky's variance instead. "plane": the given weight /
+    # variance plane as fixed weights. Either way the plane marks the bad
+    # pixels and serves the setup (initial values, masses).
+    variance_model = "model"
     # jax matmul / convolution precision for float32 ("highest", "high" or
-    # "default"; see _backend): "default" lets Ampere GPUs run the prior's
-    # convolutions on tensor cores in TF32, several times faster, at the
-    # cost of ~1e-3 relative rounding in the network output that the energy's
-    # 1/sigma factor amplifies in the log density the Metropolis test sees.
-    # Applied at the start of sample() (it changes what jax compiles).
+    # "default"; see _backend). Applied at the start of sample() (it changes
+    # what jax compiles).
     matmul_precision = "highest"
-    # A chain that has fallen behind the others on the data (its log-likelihood
-    # more than restart_loglik_gap below the top chain's at the end of
-    # restart_chunks consecutive chunks) is proposed the top chain's state
-    # and step sizes, and takes them with the Metropolis probability
-    # min(1, pi_t(top) / pi_t(chain)) on the full annealed density
-    # (sampler.accept_copy): a chain that is behind on the data but ahead on
-    # the prior by more keeps its state. Only from t <= restart_from_t on:
-    # earlier the likelihood is still broadened and healthy chains sit far
-    # apart on it. The trigger uses the likelihood, not the density, because
-    # the prior energy of the margin pixels differs by ~1e4 between chains
-    # that agree on the data; the test uses the density because that is the
-    # target. Restarts stop when the draws start. A restarted chain shares
-    # its past with its source, so the chains are no longer independent.
-    # Off by default: with the long plateaus it hardly ever fired, and a bad
-    # chain seen through to the end can be judged and rejected, or heals on
-    # its own, whereas a copied one hides the failure.
-    restart_lagging_chains = False
-    restart_loglik_gap = 2000.0
-    restart_from_t = 0.7
-    restart_chunks = 2
     # The host prior's per-pixel energy level is subtracted inside its sum
     # (model.meta.prior_energy_offset, a function of sigma; see build_prior):
-    # the raw total is ~1e7 at small sigma, where float32 resolves only ~1, and a
-    # Metropolis test needs ~0.01. The level is calibrated once at setup on this
-    # object's initial scene noised to prior_offset_sigmas values of sigma and
-    # interpolated in log sigma. Besides making the test work, the logged log
-    # prior then reads as "distance from a typical noised scene at this sigma".
+    # the raw total is ~1e7 at small sigma, where float32 resolves only ~1, and
+    # a Metropolis test needs ~0.01. The level is calibrated once at setup on
+    # this object's initial scene noised to prior_offset_sigmas values of sigma
+    # and interpolated in log sigma. The logged log prior then reads as
+    # "distance from a typical noised scene at this sigma".
     prior_energy_offset = True
     prior_offset_sigmas = 64
-    # Evaluate the likelihood on the Tweedie estimate of the clean scene,
-    # x + sigma_t^2 * prior score, instead of on the noisy x_t (hmc.Target). On the
-    # noisy scene the likelihood squeezes the sigma_t noise out wherever the data
-    # constrain it and leaves it in the PSF margin (the "box"); on the denoised
-    # scene it is insensitive to the noise and the annealed states stay noised
-    # versions of the t = 0 posterior. The broadening then uses the denoiser's
-    # residual variance sigma^2 s^2 / (sigma^2 + s^2), s the prior's data scale.
-    # Off at t = 0, so the hold samples the plain posterior. The denoiser's
-    # Jacobian in the force (hmc.Target): "identity", "scalar" (the Jacobian of
-    # a Gaussian prior of scale tweedie_jacobian_sigma, s_a^2 / (sigma_t^2 +
-    # s_a^2), the PiGDM assumption the broadening already makes; None = the
-    # prior's data scale) or "exact" (a Hessian-vector product of the prior per
-    # evaluation). Whatever the choice the Metropolis test is exact for the
-    # target; the identity overstates the likelihood force at large sigma_t by
-    # sigma_t^2 / s_a^2 (lik/prior force ratio ~100 at t = 1, step sizes 1e-5).
-    tweedie = True
-    tweedie_jacobian = "scalar"
-    tweedie_jacobian_sigma = None
-    # The residual variance v(sigma) of the denoised scene, used by the
-    # broadening and, as v / sigma^2, by the scalar Jacobian. "formula": the
-    # Gaussian-prior value above. Or measured at setup on the prior's own
-    # samples noised and denoised (sampler.calibrate_tweedie_variance,
-    # tweedie_variance_samples scenes drawn with tweedie_variance_steps Heun
-    # steps, tweedie_variance_sigmas values of sigma up to the start):
-    # "pixel", the mean squared error of a scene pixel, or "data", the value
-    # that reproduces the error of the rendered images of this object's
-    # cutouts (the denoiser's errors are correlated under a PSF footprint, so
-    # the two differ by a large factor). With a measured variance
-    # tweedie_jacobian_sigma is not used.
-    tweedie_variance = "formula"
-    tweedie_variance_samples = 16
-    tweedie_variance_sigmas = 12
-    tweedie_variance_steps = 128
-    # Render the scene at x - v_t/2 inside the likelihood, v_t the residual
-    # log-variance the broadening uses (hmc.Target): the data constrain the local
-    # average of exp(x), which is exp(mu + v/2) for a field with log-mean mu and
-    # scatter v, so without this the log-level is pushed down by v/2 wherever
-    # the data have a say and not in the PSF margin (the dark box). Zero at t = 0.
-    mean_correction = False
-    # When the likelihood is switched on, like a parameter block's release time:
-    #   None      from the first step (warmup included)
-    #   "anneal"  off during the warmup, on from the first annealing step
-    #   a float   on once t <= that value
-    # Until then the target is the prior alone, no block is released and the
-    # Gibbs refresh is skipped. When the likelihood comes on the step size is cut
-    # by likelihood_step_factor and the adaptation uses the warmup's faster rates
-    # for rewarm_chunks chunks. On real data a prior-only warmup collapsed the
-    # chains: the prior carries the scene away from the data and the likelihood
-    # is then too stiff. Keep None unless the start is known to be far from the prior.
-    likelihood_t = None
-    likelihood_step_factor = 0.5
-    rewarm_chunks = 4  # also used after every block release, for the non-scene step
 
-    initial_step_size = 0.1  # starting point of the step size search
-    initial_step_clip = (
-        2.0  # per-chain initial step sizes are clipped to within this factor of the chain median
-    )
+    # Step size adaptation, per chain and per chunk: multiplied by step_down
+    # below target_acceptance - acceptance_tol, by step_up above
+    # target_acceptance + acceptance_tol; the *_warmup rates apply for the
+    # first chunks of the run and of the hold and after a block release, where
+    # the step size has far to go.
+    initial_step_size = 0.1
     target_acceptance = 0.6
     acceptance_tol = 0.05
-    step_down, step_up = 0.5, 1.4  # during annealing / hold
-    # Faster during warmup: the initial search happens far from the typical set
-    # where gradients are large, so it starts tiny and must catch up quickly
+    step_down, step_up = 0.5, 1.4
     step_down_warmup, step_up_warmup = 0.1, 1.8
+    stuck_acceptance = 0.1  # a chain whose acceptance over a chunk is below this is named in the log
 
-    # Test modes.
-    # likelihood=False: the likelihood is replaced by 0, every non-scene block
-    # stays frozen, and a reference draw from the prior's probability-flow
-    # sampler is stored in the trace for comparison; the run then produces a
-    # draw from the prior alone, started like a real run (t_start from
-    # sigma_start, the initial scene plus noise) so that it isolates the prior
-    # and the initialisation. prior_only_from_noise instead starts at t = 1
-    # from a draw of the prior's t = 1 marginal, which tests the prior alone.
-    likelihood = True
-    pflow_reference_steps = 256
-    prior_only_from_noise = False
-    # freeze_non_scene: keep the likelihood but never release any non-scene
-    # block, so only the scene pixels are sampled against prior and
-    # likelihood; fluxes and the other parameters stay at their initial values.
-    # Separates "the scene sampling is wrong" from "the block releases break it".
-    freeze_non_scene = False
-    # Posterior runs start the scene at the initial scene plus Gaussian noise of
-    # sigma(t_start) in log I, i.e. a draw of the prior's t_start marginal
-    # conditioned on that scene, rather than at the clean scene itself (which is
-    # far from the warmup target). The Jacobian diagonal and the Gauss-Newton
-    # mass are still evaluated at the clean scene.
-    start_noise = True
-    # |log I| beyond this overflows exp() in float32 (the limit is ~88). The
-    # target is truncated to this box on the scene and the predictor is clipped
-    # to it, which matters only near t = 1 in test mode (sigma_max ~ 27 puts the
-    # box at ~3 sigma); posterior runs never come near it.
+    # |ln I| beyond this overflows exp() in float32 (the limit is ~88). The
+    # scene is kept in this box by reflection (hmc.fold_into_box); a run never
+    # comes near it unless something has gone wrong.
     max_abs_log_scene = 80.0
     # Reflecting walls on each point source's position, this far (arcsec, each
     # axis) from the input position; None for no walls. The input position is
     # good to a few data pixels at worst, and without the walls a position can
-    # run away while the likelihood is broad (mid-anneal) and never return: on 32
-    # Rubin-like mocks (2026-11) 3 of 512 chains ended 1 to 1.9 arcsec out, 5 to 9
-    # widths of the Gaussian position prior, with a log likelihood 270 to 1340
-    # below the other chains. The walls are reflections in the leapfrog (as for
-    # the scene's box), not caskade's two-sided `valid`: see hmc.make_chunk_runner.
+    # run away while the likelihood is soft (the upper levels) and never
+    # return. The walls are reflections in the leapfrog, not a clipped
+    # coordinate: beyond a clip the density is flat while its gradient is not,
+    # and a chain that gets there loses its acceptance.
     ps_position_range = 0.6
-    stuck_acceptance = 0.1  # per-chunk acceptance below this is reported
-    min_step_size = 1e-8  # step size below this is reported as collapsed
 
     # Initial scene (init_scene.py). Pixels below init_threshold_sigma x the
     # stack's own noise (measured on it, scaled per pixel by the coverage) are
@@ -515,26 +316,20 @@ class Novamac:
 
     # Prior configuration (build_prior). prior_scene_factor: the host prior is
     # shown the scene this many times brighter than the likelihood renders it
-    # (log I + log(factor) goes to the prior); 1 switches it off. prior_widths:
-    # the Gaussian prior widths of the non-scene parameters; "wcs" None means
-    # one data pixel.
+    # (ln I + ln(factor) goes to the prior); 1 switches it off.
     prior_scene_factor = 1.0
     # prior_t_min: the diffusion time the host prior is shown is
     # t_a = prior_t_min + (1 - prior_t_min) * t, i.e. the prior is used as if
     # trained with sigma_min = sigma(prior_t_min) (build_prior sets
-    # model.meta.prior_sde, and the sampler's sigma(t), broadening, Tweedie
-    # shift, mass and offset table all follow that schedule). The anneal and
-    # the plain-likelihood hold still end at t = 0: it is a posterior under a
-    # prior with a slightly larger sigma_min, for a model that is not well
-    # trained at its own. 0 = the prior's own sigma_min. The ncsnpp_energy_v2
-    # prior needed 0.1; the ncsnpp_encoder priors are used on their own
-    # schedule, t = 1 to 0.
+    # model.meta.prior_sde, and the sampler's sigma(t), ladder, masses and
+    # offset table all follow that schedule): for a prior that is not well
+    # trained at its own smallest noise level. 0 = the prior's own schedule.
     prior_t_min = 0.0
+    # The Gaussian prior widths of the non-scene parameters.
     prior_widths = {
         "wcs": 0.02,  # arcsec; None = one data pixel
         "ps_position": 0.2,  # arcsec; a data pixel: the input position is at least that good
-        # the PSF is sampled as (n, FWHM, e1, e2) per image (psf.moffat_to_shape); starting
-        # points for a pipeline PSF model, to be checked against real data
+        # the PSF is sampled as (n, FWHM, e1, e2) per image (psf.moffat_to_shape)
         "psf_n": 0.2,
         "psf_fwhm": 0.02,  # relative
         "psf_e": 0.01,  # each ellipticity component, e = (1 - q) / (1 + q)
@@ -617,8 +412,8 @@ class Novamac:
           noise_floor, noise_gain (N,) or float  the noise model of variance_model="model": variance =
                                     floor + gain x max(model, 0) per pixel, floor in data units^2 (read
                                     noise and dark current), gain in data units per electron. None:
-                                    fitted from the variance plane against the data, which must hold
-                                    the sky (see the variance_model setting)
+                                    fitted from the variance plane against the data (see the
+                                    variance_model setting; best with data that hold the sky)
           init_image (Hs, Ws)       initial scene on the scene grid, data units per arcsec^2
                                     (drizzled stack of the templates)
 
@@ -638,7 +433,7 @@ class Novamac:
         unknown = set(settings) - set(self.setting_names())
         if unknown:
             raise TypeError(f"unknown settings {sorted(unknown)}; see Novamac.setting_names()")
-        for k in ("release_t", "release_latest_t", "prior_widths"):  # never share a mutable default
+        for k in ("release_t", "prior_widths"):  # never share a mutable default
             setattr(self, k, dict(getattr(self, k)))
         for k, v in settings.items():
             setattr(
@@ -782,16 +577,6 @@ class Novamac:
         }
 
     @property
-    def n_plateaus(self):
-        """Number of plateaus in the anneal."""
-        return len(plateau_lengths(self.plateau_at, self.plateau_steps)[1])
-
-    @property
-    def anneal_total(self):
-        """Length of the anneal phase: anneal_steps plus the plateaus."""
-        return self.anneal_steps + int(plateau_lengths(self.plateau_at, self.plateau_steps)[1].sum())
-
-    @property
     def n_images(self):
         return self.data.shape[0]
 
@@ -855,16 +640,22 @@ class Novamac:
             if np.median(scatter) > 1e-3:
                 log("WARNING: the variance plane is not a straight line in the data pixel by pixel, so it was not built from these pixel "
                     "values (or the data do not hold the sky): the fitted gain is then too shallow. Give noise_floor and noise_gain.")  # fmt: skip
+            flat = ~(self.noise_gain > 0)  # a plane that does not rise with the flux: that image keeps its plane's level as a constant variance
+            if flat.any():
+                self.noise_floor, self.noise_gain = np.where(flat, plane, self.noise_floor), np.where(flat, 0.0, self.noise_gain)
+                log(f"the variance plane of {int(flat.sum())} of {self.n_images} images does not rise with the data: their variance is the "
+                    "plane's median, whatever the model (variance_model='plane' keeps the plane pixel by pixel)")  # fmt: skip
         else:
             source = "given"
         model_var = self.noise_floor + self.noise_gain * np.maximum(level, 0.0)
-        if not (np.all(np.isfinite(self.noise_floor)) and np.all(np.isfinite(self.noise_gain)) and np.all(self.noise_gain > 0) and np.all(model_var > 0)):
-            raise ValueError(f"{self.name}: the noise model is not usable (floor {self.noise_floor}, gain {self.noise_gain}): the gain must be "
-                             "positive and floor + gain x the data's level positive. Do the data hold the sky?")  # fmt: skip
+        if not (np.all(np.isfinite(self.noise_floor)) and np.all(np.isfinite(self.noise_gain)) and np.all(self.noise_gain >= 0) and np.all(model_var > 0)):
+            raise ValueError(f"{self.name}: the noise model is not usable (floor {self.noise_floor}, gain {self.noise_gain}): the gain must not "
+                             "be negative and floor + gain x the data's level must be positive")  # fmt: skip
+        electrons = np.where(self.noise_gain > 0, 1.0 / np.where(self.noise_gain > 0, self.noise_gain, 1.0), np.nan)  # per data unit
         log(f"variance from the model: floor + gain x max(model, 0) per image, {source}; gain median {np.median(self.noise_gain):.4g} "
             f"(data units per electron), floor median {np.median(self.noise_floor):.4g}, i.e. a read noise of "
-            f"{np.median(np.sqrt(np.maximum(self.noise_floor, 0.0)) / self.noise_gain):.3g} electrons; the data's level is "
-            f"{np.median(level / self.noise_gain):.4g} electrons per pixel (median); model variance at that level / the plane's median: "
+            f"{np.nanmedian(np.sqrt(np.maximum(self.noise_floor, 0.0)) * electrons):.3g} electrons; the data's level is "
+            f"{np.nanmedian(level * electrons):.4g} electrons per pixel (median); model variance at that level / the plane's median: "
             f"{np.median(model_var / plane):.4f}")  # fmt: skip
 
     def _initial_scene(self, crtan):
@@ -996,32 +787,26 @@ class Novamac:
                if H > max_cutout else f", so the {H}-px cutout fits"),
         ]  # fmt: skip
 
-    # Schedule helpers
-    #####################################################################
-    def _likelihood_on(self, step, t):
-        """Whether the likelihood is part of the target for the chunk starting at (step, t)."""
-        if not self.likelihood:
-            return False
-        if self.likelihood_t is None:
-            return True
-        if self.likelihood_t == "anneal":
-            return step >= self.warmup_steps
-        return t <= float(self.likelihood_t)
-
-    def phase_of(self, step):
-        if step <= self.warmup_steps:
-            return "warmup"
-        if step <= self.warmup_steps + self.anneal_total:
-            return "anneal"
-        return "hold"
-
     # Sampling
     #####################################################################
+    def _level_cycles(self):
+        """The most cycles a chain may spend at each level (tether_cycles, one entry per level)."""
+        return np.broadcast_to(np.asarray(self.tether_cycles, dtype=int), (int(self.tether_levels),)).copy()
+
+    def phase_of(self, step):
+        """"tether" or "hold" for a step of the run in self.trace (before a run: of the longest possible tether phase)."""
+        tether_total = int(self.trace["anneal_steps"]) if self.trace is not None else int(self._level_cycles().sum())
+        return "tether" if step <= tether_total else "hold"
+
     def sample(self, seed=None):
-        """Run the annealed sampler and write the products (products.py).
-        Returns the trace dict (also kept as self.trace)."""
-        if self.save_every % self.chunk_steps != 0:
-            raise ValueError("save_every must be a multiple of chunk_steps")
+        """Run the annealed tether and the hold (see the module docstring and
+        tether.py) and write the products (products.py). Returns the trace
+        dict (also kept as self.trace)."""
+        n_chunk = int(self.chunk_steps)
+        n_levels = int(self.tether_levels)
+        cycles = self._level_cycles()
+        if self.save_every % n_chunk != 0 or self.hold_steps % n_chunk != 0 or np.any(cycles % n_chunk != 0):
+            raise ValueError("save_every, hold_steps and tether_cycles must be multiples of chunk_steps")
         C = self.num_chains
         timings = {}
         rng = jax.random.key(self.seed if seed is None else seed)
@@ -1033,15 +818,9 @@ class Novamac:
 
         with Timer("build model", timings):
             model = self.build_model()
-        likelihood_args = self.likelihood_args
-        log(
-            f"{self.name}: {self.n_images} cutouts ({int(self.is_template.sum())} templates), {self.n_sources} point source(s)"
-        )
+        log(f"{self.name}: {self.n_images} cutouts ({int(self.is_template.sum())} templates), {self.n_sources} point source(s)")
         for line in self.geometry_report():
             log(line)
-
-        # Parameter layout: group 0 is sampled (unconstrained inside ValidContext),
-        # group 1 is the template indicator, dynamic for vmapping but never sampled.
         with ck.ValidContext(model):
             x0, group1 = model.get_values()
         x0 = jnp.asarray(x0, dtype=DTYPE)
@@ -1049,973 +828,513 @@ class Novamac:
         as_dev = lambda a: jnp.asarray(np.asarray(a), dtype=DTYPE)  # noqa: E731
         dim = x0.shape[0]
         log_lik, log_prior, images = make_log_parts(model, group1)
-        log_prior_nuisance = make_nuisance_log_prior(model, group1) if self.nuisance_hmc else None
-        if self.nuisance_hmc and log_prior_nuisance is None:
-            log(
-                "WARNING: the model has no log_prior_nuisance; non-scene blocks move in the scene HMC with the shared step size"
-            )
-        no_likelihood = not self.likelihood
-        if no_likelihood:
-            log(
-                "TEST MODE: likelihood switched off, sampling the prior alone; non-scene blocks stay frozen"
-                + (
-                    "; starting from the t=1 marginal"
-                    if self.prior_only_from_noise
-                    else "; starting like a real run (initial scene + noise at t_start)"
-                )
-            )
-            log_lik = jax.jit(lambda x, extra_var: jnp.zeros((), dtype=x.dtype))
-        sde = sampler_sde(model)  # sigma_min raised to sigma(prior_t_min) when that is set
+        log_prior_nuisance = make_nuisance_log_prior(model, group1)
+        sde = sampler_sde(model)
         sigma_fn = make_sigma_fn(sde)
-        tweedie = self.tweedie and not no_likelihood
-        data_std = self.prior.config["sde"].get("data_std")
-        if tweedie and data_std is None:
-            raise ValueError("tweedie needs the prior's data_std (sde.data_std in its config.json)")
-        from_noise = no_likelihood and self.prior_only_from_noise
-        t_start = 1.0 if from_noise else start_time(sde, self.sigma_start)
-        log(
-            f"schedule starts at t={t_start:.3f} (sigma={float(sigma_fn(t_start)):.3g}; sigma range [{sde.sigma_min:.3g}, {sde.sigma_max:.3g}])"
-            + (
-                f"; the prior is shown t_a = {self.prior_t_min:g} + {1 - self.prior_t_min:g} t (prior_t_min): its own sigma_min "
-                f"{float(model.meta.host_prior.sde.sigma_min):.3g} is never reached"
-                if self.prior_t_min > 0
-                else ""
-            )
-        )
-
         pix = model.models.pixelated_batch_model.model
         scene_idx = block_indices(model, [pix.I.logI])
         scene_dev_idx = jnp.asarray(scene_idx)
         nuisance_idx = np.setdiff1d(np.arange(dim), scene_idx)
-        log_lik_nuisance = (
-            None if self.nuisance_full_gradient or log_prior_nuisance is None
-            else make_nuisance_log_lik(model, group1, pix.I.logI)
+        n_scene = len(scene_idx)
+        log_lik_nuisance = make_nuisance_log_lik(model, group1, pix.I.logI)
+        log_lik_scene = make_scene_log_lik(model, group1, pix.I.logI)
+        scene_mask = np.zeros(dim)
+        scene_mask[scene_idx] = 1.0
+
+        # The ladder
+        rho, level_t = tether_levels(sde, self.tether_rho_start, self.tether_rho_end, n_levels)
+        cycles_txt = f"{cycles[0]}" if np.all(cycles == cycles[0]) else "/".join(str(c) for c in cycles)
+        t_start = float(start_time(sde, float(rho[0])))
+        prior_scale = self.prior.config["sde"].get("data_std")
+        if prior_scale is None:
+            raise ValueError("the tie needs the prior's data scale (sde.data_std in its config.json)")
+        prior_scale = float(prior_scale)
+        width = tether_tie_width(rho, prior_scale)  # the tie's width r at every level
+        inv_mass_z = 1.0 / (1.0 / rho**2 + width**2 / rho**4)  # z in the joint move: the prior at most 1 / rho^2 curved, plus the tie
+        log(
+            f"{n_levels} levels of at most {cycles_txt} cycles, rho = {rho[0]:.3g} ... {rho[-1]:.3g} in ln I (t = {level_t[0]:.3f} ... {level_t[-1]:.3f}; "
+            f"sigma range [{sde.sigma_min:.3g}, {sde.sigma_max:.3g}]); tie width {width[0]:.3g} ... {width[-1]:.3g} (prior scale {prior_scale:.3g}); "
+            f"{self.num_integration_steps} / {self.nuisance_integration_steps} leapfrog steps (scene / non-scene)"
         )
-        log_lik_scene = (
-            None if self.scene_full_gradient or log_prior_nuisance is None or no_likelihood
-            else make_scene_log_lik(model, group1, pix.I.logI)
-        )
+        if self.prior_t_min > 0:
+            log(f"the prior is shown t_a = {self.prior_t_min:g} + {1 - self.prior_t_min:g} t (prior_t_min)")
+
         prior_offset_table = None
         if self.prior_energy_offset:
             rng, key_off = jax.random.split(rng)
             with Timer("prior energy offset calibration", timings):
-                scene_log = np.asarray(x0)[scene_idx].reshape(
-                    pix.I.shape
-                )  # log I of the initial scene
-                prior_offset_table = calibrate_prior_offset(
-                    model, scene_log, key_off, self.prior_offset_sigmas
-                )
-            sg, val = prior_offset_table
-            mult = float(model.meta.prior_offset_multiplicity)
-            log(
-                f"prior energy offset per pixel: {val[0] * mult:.4g} at sigma={sg[0]:.3g} ... {val[-1] * mult:.4g} at sigma={sg[-1]:.3g} "
-                f"(x{len(scene_idx)} pixels; subtracted inside the prior's sum so the logged log prior is relative to a typical noised scene"
-                + (f"; the prior takes its pixel_offset off {mult:g} times per pixel, so it is passed 1/{mult:g} of this" if mult != 1 else "")
-                + ")"
-            )
-        # the analytic Jacobian diagonals of the scene (jacobian.SceneJacobian):
-        # evaluated at the initial scene further down, and by the variance
-        # calibration here
-        jac = None
-        if not no_likelihood:
-            with Timer("Jacobian diagonals: geometry (analytic, includes compile)", timings):
-                jac = SceneJacobian(
-                    self.crpix, self.crtan, self.CD, self.ps_center[0], self.scene_pixel_scale, pix.I.shape, self.data.shape[1:],
-                    self.weight, self.mask, self.psf_n, self.psf_Rd, self.psf_q, self.psf_PA, self.psf_shape, sub=self.psf_upsample,
-                )  # fmt: skip
-        # the residual variance of the denoised scene: the Gaussian-prior
-        # formula or a table measured on the prior's samples (tweedie_variance)
-        if self.tweedie_variance not in ("formula", "pixel", "data"):
-            raise ValueError(f"tweedie_variance must be 'formula', 'pixel' or 'data', got {self.tweedie_variance!r}")
-        variance_table, variance_cal = None, None
-        if tweedie and self.tweedie_variance != "formula":
-            rng, key_var = jax.random.split(rng)
-            sig_cal = np.geomspace(float(sde.sigma_min), max(float(sigma_fn(t_start)), 2.0 * float(sde.sigma_min)), int(self.tweedie_variance_sigmas))
-            with Timer("Tweedie residual variance calibration (includes compile)", timings):
-                variance_cal = calibrate_tweedie_variance(
-                    model, images, x0, scene_idx, sig_cal, key_var, jac, float(pix.scale.npvalue), ((self.weight > 0) & ~np.asarray(self.mask, dtype=bool)).ravel(),
-                    int(self.tweedie_variance_samples), int(self.tweedie_variance_steps),
-                )  # fmt: skip
-            variance_table = (variance_cal["sigma"], variance_cal[self.tweedie_variance])
-            if not (np.all(np.isfinite(variance_table[1])) and np.all(variance_table[1] > 0)):
-                raise RuntimeError(f"{self.name}: the measured Tweedie residual variance is not finite and positive: {variance_table[1]}")
-            log(
-                f"Tweedie residual variance measured on {self.tweedie_variance_samples} prior samples ('{self.tweedie_variance}' in use); "
-                "sigma: formula | per scene pixel | in the model images (median over samples)"
-            )
-            for i, sg in enumerate(variance_cal["sigma"]):
-                log(
-                    f"  {sg:8.4g}: {sg**2 * float(data_std) ** 2 / (sg**2 + float(data_std) ** 2):9.4g} | {variance_cal['pixel'][i]:9.4g} | "
-                    f"{variance_cal['data'][i]:9.4g} ({variance_cal['data_median'][i]:.4g})"
-                )
-        broaden_fn = make_broadening_fn(
-            sde, float(data_std) if tweedie else None, variance_table
-        )  # extra variance = broaden_fn(t) * diag(JJ^T)
-        log_var_fn = (
-            make_log_variance_fn(sde, float(data_std) if tweedie else None, variance_table)
-            if (self.mean_correction and not no_likelihood)
-            else None
-        )
-        scene_mask = np.zeros(dim)
-        scene_mask[scene_idx] = 1.0
-        jacobian_sigma = (
-            float(data_std if self.tweedie_jacobian_sigma is None else self.tweedie_jacobian_sigma)
-            if tweedie and self.tweedie_jacobian == "scalar"
-            else None
-        )
-        jacobian_fn = make_jacobian_factor_fn(sde, variance_table) if variance_table is not None else None
-        target = make_target(
-            log_lik,
-            log_prior,
-            sigma_fn,
-            as_dev(scene_mask),
-            tweedie,
-            self.tweedie_jacobian,
-            log_var_fn,
-            jacobian_sigma,
-            jacobian_fn=jacobian_fn,
-        )
-        # the scene step's target: the likelihood force on the scene only (the
-        # same density; make_score_fn and the curvature probes keep `target`)
-        target_scene = (
-            make_target(log_lik, log_prior, sigma_fn, as_dev(scene_mask), tweedie, self.tweedie_jacobian, log_var_fn, jacobian_sigma,
-                        lik_scene=log_lik_scene, scene_idx=scene_idx, nuisance_idx=nuisance_idx, jacobian_fn=jacobian_fn)
-            if log_lik_scene is not None
-            else target
-        )  # fmt: skip
-        if log_var_fn is not None:
-            log(
-                f"mean correction: the likelihood renders the scene at x - v_t/2 (v_{{t_start}}/2 = {0.5 * float(log_var_fn(t_start)):.3g} in log I)"
-            )
-        # the prior-only target used while the likelihood is off (no likelihood cost at all)
-        zero_lik = jax.jit(lambda x, extra_var: jnp.zeros((), dtype=x.dtype))
-        target_off = make_target(zero_lik, log_prior, sigma_fn, as_dev(scene_mask), False, "identity")
-        if not no_likelihood and self.likelihood_t is not None:
-            log(
-                f"likelihood switched on {'from the first annealing step' if self.likelihood_t == 'anneal' else f'once t <= {float(self.likelihood_t):g}'}; "
-                f"prior alone before that (step size x{self.likelihood_step_factor:g} at the switch, then {self.rewarm_chunks} chunks of warmup-rate adaptation)"
-            )
-        if tweedie:
-            log(
-                f"Tweedie: likelihood evaluated at x + sigma_t^2 * prior score on the scene for t > 0 (plain at t = 0); "
-                + (
-                    f"broadening uses sigma^2 s^2 / (sigma^2 + s^2) with s = {float(data_std):.3g}"
-                    if variance_table is None
-                    else f"broadening uses the measured residual variance ('{self.tweedie_variance}')"
-                )
-                + {
-                    "exact": "; exact denoiser Jacobian in the force",
-                    "identity": "; identity Jacobian in the force",
-                    "scalar": (
-                        f"; scalar denoiser Jacobian s_a^2 / (sigma_t^2 + s_a^2) in the force, s_a = {jacobian_sigma or 0:.3g} "
-                        if jacobian_fn is None
-                        else "; scalar denoiser Jacobian v / sigma_t^2 in the force "
-                    )
-                    + f"(factor {float(target.jacobian_factor(t_start)):.3g} at t_start)",
-                }[self.tweedie_jacobian]
-            )
-        pflow_reference = None
+                scene_log = np.asarray(x0)[scene_idx].reshape(pix.I.shape)
+                prior_offset_table = calibrate_prior_offset(model, scene_log, key_off, self.prior_offset_sigmas)
+        with Timer("Jacobian diagonals: geometry (analytic, includes compile)", timings):
+            jac = SceneJacobian(
+                self.crpix, self.crtan, self.CD, self.ps_center[0], self.scene_pixel_scale, pix.I.shape, self.data.shape[1:],
+                self.weight, self.mask, self.psf_n, self.psf_Rd, self.psf_q, self.psf_PA, self.psf_shape, sub=self.psf_upsample,
+            )  # fmt: skip
         for line in self.init_info["report"]:
             log(line)
-        if from_noise:
-            # start the scene from the t = 1 marginal: x ~ N(data_mean, sigma_max^2)
-            # in the prior's coordinate, which for the sampler (log I) is the same
-            # thing since I = exp(x) is the prior's to_flux
-            rng, key_start = jax.random.split(rng)
-            prior = model.meta.host_prior
-            noise = prior.sde.data_mean + prior.sde.sigma_max * jax.random.normal(
-                key_start, (len(scene_idx),), DTYPE
-            )
-            noise = noise - float(
-                np.log(getattr(model.meta, "prior_scene_factor", 1.0))
-            )  # prior units -> scene units
-            n_clipped = int(jnp.sum(jnp.abs(noise) > self.max_abs_log_scene))
-            noise = jnp.clip(noise, -self.max_abs_log_scene, self.max_abs_log_scene)
-            x0 = x0.at[jnp.asarray(scene_idx)].set(noise)
-            if n_clipped:
-                log(
-                    f"  {n_clipped} start pixels clipped to |log I| <= {self.max_abs_log_scene:g} (float32 exp range)"
-                )
-            log(f"scene started from the t=1 marginal (sigma_max={prior.sde.sigma_max:.3g})")
-        if no_likelihood:
-            rng, key_ref = jax.random.split(rng)
-            prior = model.meta.host_prior
-            with Timer("pflow reference sample (includes compile)", timings):
-                ref = prior.sample(key_ref, n=C, n_steps=self.pflow_reference_steps)
-                # (chains, H, W) in the scene's units (the prior's flux divided by the factor it is shown)
-                pflow_reference = np.asarray(prior.to_flux(ref))[:, 0] / float(
-                    getattr(model.meta, "prior_scene_factor", 1.0)
-                )
-            log(f"pflow reference drawn with {self.pflow_reference_steps} Heun steps")
-        blocks = parameter_blocks(model, self.release_t, self.release_latest_t)
-        # per-coordinate release time handed to the runner: +inf = free, -inf =
-        # frozen; a block's entries are set when it is actually released
+
+        # The mean shift of the tie at every level (tether.py): (tie width^2 - true per-pixel variance) / 2
+        rng, key_var = jax.random.split(rng)
+        sig_cal = np.geomspace(float(sde.sigma_min), max(float(rho[0]), 2.0 * float(sde.sigma_min)), int(self.tether_shift_sigmas))
+        with Timer("Tweedie residual variance calibration (includes compile)", timings):
+            cal = calibrate_tweedie_variance(model, sig_cal, key_var, int(self.tether_shift_samples))
+        v_pix = np.exp(np.interp(np.log(rho), np.log(cal["sigma"]), np.log(cal["pixel"])))  # the true per-pixel variance of ln I given z
+        shift = 0.5 * np.clip(width**2 - v_pix, 0.0, None)
+        log("mean shift of the tie = (tie width^2 - measured per-pixel Tweedie residual) / 2; rho: tie width^2 | measured | shift")
+        for k in range(n_levels):
+            log(f"  {rho[k]:8.4g}: {width[k] ** 2:9.4g} | {v_pix[k]:9.4g} | {shift[k]:.4g}")
+
+        # Blocks: a non-scene coordinate moves for the chains whose level's diffusion time is at or below its t_release
+        blocks = parameter_blocks(model, self.release_t)
         t_release = np.full(dim, np.inf)
-        if self.freeze_non_scene and not no_likelihood:
-            log("FROZEN MODE: likelihood kept, non-scene blocks never released (scene pixels only)")
         for b in blocks:
-            if (no_likelihood or self.freeze_non_scene) and b.name != "scene_scale":
-                b.freeze()  # never released
-            if b.name == "scene_scale" and (
-                self.freeze_scene_scale or no_likelihood or self.freeze_non_scene
-            ):
-                b.freeze()  # fixed unit conversion (nothing constrains it without the likelihood)
+            if b.name == "scene_scale" and self.freeze_scene_scale:
+                b.freeze()
             if b.name in self.frozen_blocks:
                 b.freeze()
                 log(f"{b.name} frozen at its initial values (frozen_blocks)")
-            t_release[b.idx] = np.inf if b.t_earliest >= t_start else -np.inf
-        log(f"{dim} parameters: {len(scene_idx)} scene pixels")
-        for b in blocks:
-            when = f"t <= {b.t_earliest:.3g} (sigma {float(sigma_fn(min(b.t_earliest, 1.0))):.3g})"
-            if b.t_latest < b.t_earliest:
-                when += f" if the curvature criterion holds, by t <= {b.t_latest:.3g} regardless"
-            log(f"  {b.name:11s} {len(b.idx):5d} coords, released at {when}")
-
-        # Jacobian diagonals (analytic, jacobian.SceneJacobian) at the initial
-        # scene: diag(JJ^T) for the likelihood broadening and the scene's
-        # Gauss-Newton curvature for the mass matrix (both refreshed after the
-        # warmup and at every plateau start below, mass_refresh)
-        # ----------------------------------------------------------------
-        scene_curvature = None
+            t_release[b.idx] = np.inf if b.t_release >= t_start else b.t_release
         scale0 = float(pix.scale.npvalue)
-        if no_likelihood:
-            jj = jnp.zeros(int(np.prod(self.data.shape)), dtype=DTYPE)
-        else:
-            with Timer("Jacobian diagonals (analytic, includes compile)", timings):
-                I0_sq = np.exp(2.0 * np.asarray(x0, dtype=np.float64)[scene_idx]).reshape(pix.I.shape)
-                scene_curvature = jac.curvature(I0_sq, scale0).ravel()
-                jj = jac.jj_diag(I0_sq, scale0)
-        jj_np = np.asarray(jj)
-        if not np.all(np.isfinite(jj_np)):
-            raise RuntimeError(f"{self.name}: non-finite Jacobian diagonal")
-        data_var = 1.0 / np.where(self.weight > 0, self.weight, np.inf).ravel()
-        ratio_start = float(broaden_fn(t_start)) * jj_np / data_var
-        log(
-            f"diag(JJ^T): median {np.median(jj_np):.3g}, max {np.max(jj_np):.3g}; "
-            f"extra/data variance at the start: median {np.median(ratio_start):.3g}, max {np.max(ratio_start):.3g}"
-        )
 
-        # Mass matrix, once: Gauss-Newton t = 0 variance estimate
-        # ----------------------------------------------------------------
+        def jacobian_terms(I_sq):
+            return jac.curvature(I_sq, scale0).ravel(), jac.jj_diag(I_sq, scale0)
+
+        with Timer("Jacobian diagonals (analytic, includes compile)", timings):
+            I0_sq = np.exp(2.0 * np.asarray(x0, dtype=np.float64)[scene_idx]).reshape(pix.I.shape)
+            curv_now, jj_now = jacobian_terms(I0_sq)
+        if not np.all(np.isfinite(jj_now)):
+            raise RuntimeError(f"{self.name}: non-finite Jacobian diagonal")
         with Timer("Gauss-Newton mass matrix (includes compile)", timings):
-            inv_mass0, reference_var, flat, gn_curv, precision = setup_inverse_mass(
-                model,
-                images,
-                x0,
-                scene_idx,
-                blocks,
-                self.weight,
-                self.mask,
-                scene_curvature=scene_curvature,
-                likelihood=not no_likelihood,
-            )
-        gibbs_fn, lin = None, None
-        if self.linear_gibbs and not no_likelihood:
-            lin = linear_coordinates(model, flat)
-            data_flat, weight_flat = flat_data_weight(model)
-            gibbs_fn = make_linear_gibbs_fn(
-                images,
-                as_dev(data_flat),
-                as_dev(weight_flat),
-                broaden_fn,
-                lin,
-                denoise=target.denoise,
-                noise=model.meta.noise,
-            )
-            n_sky, n_flux = int(np.sum(lin["source"] < 0)), int(np.sum(lin["source"] >= 0))
-            log(
-                f"linear Gibbs refresh once per chunk on {n_sky} sky levels + {n_flux} point source fluxes (released coordinates only)"
+            inv_mass0, _, flat, gn_curv, precision = setup_inverse_mass(
+                model, images, x0, scene_idx, blocks, self.weight, self.mask, scene_curvature=curv_now
             )
         if np.any(flat):
-            # nothing constrains them (template-image fluxes, a transient epoch without a usable pixel): frozen for good
             t_release[flat] = -np.inf
-            log(
-                f"{int(np.sum(flat))} coordinates are constrained by neither the likelihood nor a proper prior and stay frozen"
-            )
-        log(
-            f"scene curvature (analytic Gauss-Newton in log I): max {np.max(gn_curv[scene_idx]):.3g}, "
-            f"median {np.median(gn_curv[scene_idx]):.3g} vs prior precision {np.max(precision[scene_idx]):.3g}"
-        )
-        log(
-            f"inv_mass0 (t=0 variance estimate): scene median {np.median(inv_mass0[scene_idx]):.3g} "
-            f"(prior sigma_min^2 = {float(sde.sigma_min) ** 2:.3g}); mass at the start adds "
-            f"{self.mass_sigma_fraction} * sigma^2 = {self.mass_sigma_fraction * float(sigma_fn(t_start)) ** 2:.3g} on the scene"
-        )
+            log(f"{int(np.sum(flat))} coordinates are constrained by neither the likelihood nor a proper prior and stay frozen")
+        log(f"{dim} parameters: {n_scene} scene pixels")
         for b in blocks:
-            log(
-                f"  {b.name:11s} median inv_mass0 {np.median(inv_mass0[b.idx]):.3g}, prior-width variance {np.median(reference_var[b.idx]):.3g}"
-            )
+            log(f"  {b.name:11s} {len(b.idx):5d} coords, released at t <= {b.t_release:.3g}, median inv_mass0 {np.median(inv_mass0[b.idx]):.3g}")
 
-        # Sanity check the starting point at both ends of the schedule
-        # ----------------------------------------------------------------
-        with Timer("log density at x0 (includes compile)", timings):
-            checks = {}
-            for t in (t_start, 0.0):
-                ll = float(log_lik(x0, broaden_fn(t) * jj))
-                lp = float(log_prior(x0, t))
-                checks[t] = (ll, lp)
-                log(f"  t={t:.3g}: log likelihood {ll:.6g}, log prior {lp:.6g}")
-        if not all(np.isfinite(v) for pair in checks.values() for v in pair):
-            raise RuntimeError(f"{self.name}: non-finite log density at the starting point")
+        lin, gibbs_fn = None, None
+        if self.linear_gibbs:
+            lin = linear_coordinates(model, flat)
+            data_flat, weight_flat = flat_data_weight(model)
+            gibbs_fn = make_linear_gibbs_fn(images, as_dev(data_flat), as_dev(weight_flat), lin, noise=model.meta.noise)
+            log(f"linear refresh once per chunk of {int(np.sum(lin['source'] < 0))} sky levels + {int(np.sum(lin['source'] >= 0))} point source fluxes")
+        walls = {}
+        center_idx = np.concatenate([b.idx for b in blocks if b.name == "ps_center"] or [np.zeros(0, dtype=int)]).astype(int)
+        if self.ps_position_range is not None and len(center_idx):
+            walls = {"wall_idx": center_idx, "wall_center": self.ps_center.ravel().astype(np.float32),
+                     "wall_half": np.full(len(center_idx), self.ps_position_range, dtype=np.float32)}  # fmt: skip
+            log(f"point source position walled to +-{self.ps_position_range:g} arcsec of the input position (reflecting)")
 
-        # Prepare outputs (clean start, a stale chain file removed)
-        # ----------------------------------------------------------------
-        files.chains.unlink(missing_ok=True)
-        tpath = files.trace
+        # Kernels
+        tether_run = make_tether_runner(
+            log_prior, log_lik_scene, sigma_fn, scene_idx, nuisance_idx, n_chunk, prior_scale, log_lik_nuisance, log_prior_nuisance,
+            int(self.num_integration_steps), int(self.nuisance_integration_steps), **walls,
+        )  # fmt: skip
+        lower = make_lower_fn(log_prior, sigma_fn, scene_idx, int(self.tether_lower_steps), self.max_abs_log_scene)
+        hold_target = make_target(log_lik, log_prior)
+        hold_target_scene = make_target(log_lik, log_prior, lik_scene=log_lik_scene, scene_idx=scene_idx, nuisance_idx=nuisance_idx)
+        hold_run = make_hold_runner(
+            hold_target_scene, int(self.num_integration_steps), n_chunk, as_dev(scene_mask), log_lik_nuisance, log_prior_nuisance,
+            int(self.nuisance_integration_steps), scene_idx, nuisance_idx, max_abs_scene=self.max_abs_log_scene, **walls,
+        )  # fmt: skip
+        score_fn = make_score_fn(hold_target, scene_idx)
+        plain_loglik = jax.jit(jax.vmap(lambda x: log_lik(x, jnp.zeros((), DTYPE))))
+        prior_grad = jax.grad(log_prior)
+        tweedie_fn = jax.jit(jax.vmap(
+            lambda y, t: jnp.exp(y[scene_dev_idx] + sigma_fn(t) ** 2 * prior_grad(y, t)[scene_dev_idx]).reshape(pix.I.shape),
+        ))  # fmt: skip
 
-        ts, plateau_starts = build_schedule(
-            t_start, self.warmup_steps, self.anneal_steps, self.hold_steps, self.plateau_at, self.plateau_steps
-        )
-        ts_prev = np.concatenate([[ts[0]], ts[:-1]])  # t of the step before each step
+        # Schedule and trace. The schedule is the longest the tether phase may last; the part the chains did not need is cut
+        # out of the trace when the last of them has finished the ladder.
+        tether_total = int(cycles.sum())
+        ts = np.concatenate([np.repeat(level_t, cycles), np.zeros(int(self.hold_steps))])
         total = len(ts)
-        chunk_bounds = [
-            (s, min(s + self.chunk_steps, total)) for s in range(0, total, self.chunk_steps)
-        ]
+        chunk_bounds = [(s, s + n_chunk) for s in range(0, total, n_chunk)]
         n_chunks = len(chunk_bounds)
-        # chunks run by the predictor alone (ramp_predictor_only; raises on a chunk
-        # that mixes ramp and fixed-t steps)
-        pred_chunks = (
-            ramp_chunks(ts, ts_prev, chunk_bounds, float(self.ramp_predictor_below))
-            if self.ramp_predictor_only
-            else np.zeros(n_chunks, bool)
-        )
-        if self.ramp_predictor_only and not pred_chunks.any():
-            raise ValueError(
-                "ramp_predictor_only needs an anneal with ramp chunks (anneal_steps > 0) starting at t <= ramp_predictor_below"
-            )
-        # from this step on every kernel is fixed (no adaptation, no restarts): the draws
-        hold_start = self.warmup_steps + self.anneal_total
-        draws_from = (
-            min(total, hold_start + self.hold_adapt_chunks * self.chunk_steps)
-            if self.hold_steps > 0
-            else total
-        )
+        level_starts = np.concatenate([[0], np.cumsum(cycles)[:-1]]).astype(int)
+        draws_from = min(total, tether_total + self.hold_adapt_chunks * n_chunk) if self.hold_steps > 0 else total
+        nan = lambda *shape: np.full(shape, np.nan)  # noqa: E731
         trace = {
-            # settings
             "name": self.name,
+            "sampler": "tether",
             "settings": json.dumps(self.settings(), default=str),
             "num_chains": C,
-            "warmup_steps": self.warmup_steps,
-            "anneal_steps": self.anneal_total,  # the anneal phase as run, plateau included (plots, diagnostics)
-            "plateau_steps": plateau_lengths(self.plateau_at, self.plateau_steps)[1],  # steps per plateau, in anneal order
-            "plateau_step": plateau_starts,  # first step of each plateau (empty without plateaus)
-            "plateau_t": ts[plateau_starts],
+            "warmup_steps": 0,
+            "anneal_steps": tether_total,  # the tether phase's length
+            "plateau_steps": cycles,  # the levels: length, first step and diffusion time (the median chain's once the run is done)
+            "plateau_step": level_starts,
+            "plateau_t": level_t,
+            "tether_rho": rho,
+            "tether_tie_width": width,
+            "tether_mean_shift": shift,
             "hold_steps": self.hold_steps,
-            "chunk_steps": self.chunk_steps,
+            "chunk_steps": n_chunk,
             "t_start": t_start,
-            "mass_sigma_fraction": self.mass_sigma_fraction,
-            "predictor_noise": self.predictor_noise,
-            "predictor": self.predictor,
-            "predictor_chunks": pred_chunks,  # chunks run by the predictor alone (ramp_predictor_only)
             "prior_t_min": self.prior_t_min,
-            "tweedie": tweedie,
             **({"prior_offset_sigma": prior_offset_table[0], "prior_offset_value": prior_offset_table[1]} if prior_offset_table is not None else {}),
-            "mean_correction": log_var_fn is not None,
-            "likelihood_t": str(self.likelihood_t),
-            "likelihood_on_step": 0 if self._likelihood_on(0, t_start) else -1,  # set when the switch happens
             "draws_from_step": draws_from,
             "score_fields": np.array(SCORE_FIELDS),
             "scene_idx": scene_idx,
             "scene_shape": np.array(pix.I.shape),
             **{f"block_idx_{b.name}": b.idx for b in blocks},
-            "inv_mass0": inv_mass0.astype(np.float32),  # the refresh overwrites this and jj_diag (the setup values stay under *_setup)
+            "inv_mass0": inv_mass0.astype(np.float32),
             "inv_mass0_setup": inv_mass0.astype(np.float32),
-            "jj_diag_setup": jj_np.astype(np.float32),
-            "tweedie_variance": self.tweedie_variance if tweedie else "none",
-            **(
-                {"tweedie_variance_sigma": variance_cal["sigma"], "tweedie_variance_value": variance_table[1],
-                 **{f"tweedie_variance_{k}": variance_cal[k] for k in ("pixel", "data", "data_median") if variance_cal[k] is not None}}
-                if variance_cal is not None
-                else {}
-            ),
-            "mass_refresh_step": [],  # the chunk-start steps at which the mass / Jacobian refresh ran
-            **({"pflow_reference": pflow_reference.astype(np.float32)} if pflow_reference is not None else {}),
+            "jj_diag_setup": jj_now.astype(np.float32),
+            "jj_diag": jj_now.astype(np.float32),
+            "mass_refresh_step": [],
             "gauss_newton_curvature": gn_curv.astype(np.float32),
-            "jj_diag": jj_np.astype(np.float32),
-            # per step
             "t": ts,
-            "logdensity": np.full((total, C), np.nan),
-            "loglik": np.full((total, C), np.nan),
-            "logprior": np.full((total, C), np.nan),
-            "accept_prob": np.full((total, C), np.nan),
-            "log_alpha": np.full((total, C), np.nan),  # log Metropolis ratio (minus the energy error)
+            **{k: nan(total, C) for k in TETHER_TRACE},
             "divergent": np.zeros((total, C), dtype=bool),
-            "predictor_rms": np.full((total, C), np.nan),  # rms scene displacement by the predictor
-            # non-scene HMC sub-step (nan while it does not exist)
-            "accept_prob_nuis": np.full((total, C), np.nan),
-            "log_alpha_nuis": np.full((total, C), np.nan),
             "divergent_nuis": np.zeros((total, C), dtype=bool),
             "steps_done": 0,
-            # per chunk (values in force *during* that chunk; scores at its end)
             "chunk_step": np.array([e for _, e in chunk_bounds]),
             "chunk_t": ts[[e - 1 for _, e in chunk_bounds]],
-            "step_size": np.full((n_chunks, C), np.nan),
-            "step_size_nuis": np.full((n_chunks, C), np.nan),
-            "scores": np.full((n_chunks, C, len(SCORE_FIELDS)), np.nan),
-            "chunk_logdensity": np.full((n_chunks, C), np.nan),  # of the state at the end of the chunk, after the Gibbs refresh
-            "chunk_loglik": np.full((n_chunks, C), np.nan),  # log-likelihood at the last step of the chunk (the restart check's input)
-            # linear Gibbs refresh at the end of each chunk: acceptance, and the
-            # proposal's mean / covariance of the physical sky + flux values (the
-            # likelihood's conditional, before the prior and the positivity constraint)
+            "step_size": nan(n_chunks, C),
+            "step_size_nuis": nan(n_chunks, C),
+            "scores": nan(n_chunks, C, len(SCORE_FIELDS)),
+            "chunk_logdensity": nan(n_chunks, C),
+            "chunk_loglik": nan(n_chunks, C),  # the plain (unsoftened) log likelihood of x at the end of the chunk
             **({
                 "lin_idx": lin["idx"], "lin_image": lin["image"], "lin_source": lin["source"], "lin_is_log": lin["is_log"],
-                "gibbs_accept": np.full((n_chunks, C), np.nan),
+                "gibbs_accept": nan(n_chunks, C),
                 "cond_mean": np.full((n_chunks, C, len(lin["idx"])), np.nan, dtype=np.float32),
                 "cond_cov": np.full((n_chunks, C, len(lin["idx"]), len(lin["idx"])), np.nan, dtype=np.float32),
             } if lin is not None else {}),
-            # which step / t each saved chain state corresponds to
             "saved_step": [],
             "saved_t": [],
-            # block releases and curvature probes
+            "saved_level": [],
             "block_names": np.array([b.name for b in blocks]),
-            "block_t_earliest": np.array([b.t_earliest for b in blocks]),
-            "block_t_latest": np.array([b.t_latest for b in blocks]),
+            "block_t_release": np.array([b.t_release for b in blocks]),
             "block_release_step": np.full(len(blocks), -1),
             "block_release_t": np.full(len(blocks), np.nan),
-            "probe_block": [],
-            "probe_step": [],
-            "probe_ratio": [],
-            # chain restarts: (step, chain restarted, chain it was copied from, reason,
-            # whether the Metropolis test accepted the copy, its log ratio)
-            "restart_step": [],
-            "restart_chain": [],
-            "restart_source": [],
-            "restart_reason": [],
-            "restart_accept": [],
-            "restart_log_alpha": [],
-            # re-noise proposals: step, and per chain whether it was accepted and its log ratio
-            "renoise_step": [],
-            "renoise_accept": [],
-            "renoise_log_alpha": [],
-            "renoise_parts": [],  # (likelihood change, prior change, proposal-density ratio) per chain
+            "chunk_level": np.full((n_chunks, C), -1, dtype=np.int16),  # the level of every chain in every tether chunk (-1: the hold)
+            "pace_step": [], "pace_chain": [], "pace_from": [], "pace_to": [], "pace_reason": [],  # every change of level; to = n_levels: finished
         }  # fmt: skip
         self.trace = trace
-
-        # Sampler state
-        # ----------------------------------------------------------------
-        positions = jnp.tile(x0, (C, 1))
-        if self.start_noise and not from_noise:
-            # noise the clean initial scene up to the warmup target's level, independently per chain
-            rng, key_start = jax.random.split(rng)
-            s0 = float(sigma_fn(t_start))
-            noised = positions[:, scene_dev_idx] + s0 * jax.random.normal(
-                key_start, (C, len(scene_idx)), DTYPE
-            )
-            n_clipped = int(jnp.sum(jnp.abs(noised) > self.max_abs_log_scene))
-            positions = positions.at[:, scene_dev_idx].set(
-                jnp.clip(noised, -self.max_abs_log_scene, self.max_abs_log_scene)
-            )
-            log(
-                f"scene start = initial scene + N(0, {s0:.3g}^2) in log I per chain"
-                + (f" ({n_clipped} of {C * len(scene_idx)} pixels clipped to |log I| <= {self.max_abs_log_scene:g})" if n_clipped else "")
-            )
-        jj_dev = as_dev(jj)
-        inv_mass0_dev = as_dev(inv_mass0)
-        scene_mask_dev = as_dev(scene_mask)
-        inv_mass_at = (
-            lambda t: inv_mass0 + self.mass_sigma_fraction * float(sigma_fn(t)) ** 2 * scene_mask
-        )  # noqa: E731
-        # the steps a mass / Jacobian refresh is due at: the end of the warmup and every plateau's first step
-        refresh_due = sorted({int(self.warmup_steps), *(int(p) for p in plateau_starts)}) if self.mass_refresh else []
-        curv_now, jj_now = gn_curv[scene_idx], jj_np
-        runners = {}
-        walls = {}
-        center_idx = np.concatenate([b.idx for b in blocks if b.name == "ps_center"] or [np.zeros(0, dtype=int)]).astype(int)
-        if self.ps_position_range is not None and len(center_idx):
-            walls = {"wall_idx": center_idx, "wall_center": self.ps_center.ravel().astype(np.asarray(positions).dtype),
-                     "wall_half": np.full(len(center_idx), self.ps_position_range, dtype=np.asarray(positions).dtype)}  # fmt: skip
-            start = np.asarray(positions)[:, center_idx]
-            if np.any(np.abs(start - walls["wall_center"]) > walls["wall_half"]):
-                raise ValueError("a point source starts outside ps_position_range of its input position")
-            log(f"point source position walled to +-{self.ps_position_range:g} arcsec of the input position (reflecting)")
-        # runners are cached by (chunk length, likelihood on, non-scene step on,
-        # predictor-only chunk, constant-t chunk): a constant-t chunk (hold,
-        # plateau) skips the predictor and reuses the prior across steps
-        make_runner = lambda n, on, nuis, pred, const=False: (  # noqa: E731
-            make_predictor_runner(target if on else target_off, broaden_fn, sigma_fn, n, self.predictor_noise, self.max_abs_log_scene)
-            if pred
-            else make_chunk_runner(
-                # the scene-only force only where the non-scene coordinates have their own sub-step
-                (target_scene if nuis else target) if on else target_off, broaden_fn, sigma_fn, self.num_integration_steps, n, self.mass_sigma_fraction,
-                self.predictor_noise, max_abs_scene=self.max_abs_log_scene, predictor=self.predictor and not const,
-                nuisance_log_prior=log_prior_nuisance if nuis else None, nuisance_steps=self.nuisance_integration_steps,
-                nuisance_log_lik=log_lik_nuisance if nuis else None, nuisance_idx=nuisance_idx, scene_idx=scene_idx,
-                reuse_prior=const and self.reuse_prior_score, carry_score=self.reuse_prior_score, **walls,
-            )
-        )  # fmt: skip
-        lik_on = self._likelihood_on(0, t_start)
-        nuis_on = False  # the non-scene sub-step exists once a non-scene block has been released
-        step_size_nuis = np.full(C, self.initial_step_size)
-        rewarm_until = (
-            -1
-        )  # chunk index until which the adaptation uses the warmup rates (set at the likelihood switch)
-        rewarm_nuis_until = -1  # same for the non-scene step (set when it first exists)
-        lag_chunks = np.zeros(C, dtype=int)  # consecutive chunks a chain has lagged on the likelihood
-        settle = []  # (step size, acceptance, non-scene step size, non-scene acceptance) of the hold's adaptation chunks
-        score_fns = {
-            True: make_score_fn(target, broaden_fn, scene_idx),
-            False: make_score_fn(target_off, broaden_fn, scene_idx),
-        }
-        renoise_fns = {}
-        if self.renoise_scene and self.renoise_every:
-            if self.renoise_every % self.chunk_steps != 0:
-                raise ValueError("renoise_every must be a multiple of chunk_steps")
-            # the proposal's extra width: the denoiser's residual variance (the
-            # Tweedie broadening's log variance) when the likelihood sees the
-            # denoised scene, nothing when it sees the noisy scene itself
-            residual_var_fn = make_log_variance_fn(sde, float(data_std)) if tweedie else None
-            renoise_fns = {
-                True: make_renoise_fn(target, broaden_fn, sigma_fn, scene_mask_dev, residual_var_fn, self.max_abs_log_scene),
-                False: make_renoise_fn(target_off, broaden_fn, sigma_fn, scene_mask_dev, residual_var_fn, self.max_abs_log_scene),
-            }
-            log(
-                f"re-noise proposal on the scene every {self.renoise_every} steps until the hold"
-                + (f" (proposal width^2 = sigma_t^2 + the Tweedie residual variance)" if tweedie else "")
-            )
-        curvature_fns = {
-            b.name: make_block_curvature_fn(target, broaden_fn, b.groups) for b in blocks
-        }
-        # blocks that are free from the start count as released at step 0: they
-        # go to the non-scene HMC sub-step from the beginning
         for bi, b in enumerate(blocks):
-            if b.t_earliest >= t_start:
+            if b.t_release >= t_start:
                 b.released_chunk = -1
-                trace["block_release_step"][bi] = 0
-                trace["block_release_t"][bi] = t_start
-                log(
-                    f"{b.name} is free from the start (t_earliest {b.t_earliest:.3g} >= t_start {t_start:.3g})"
-                )
-                if log_prior_nuisance is not None and lik_on:
-                    nuis_on = True
+                trace["block_release_step"][bi], trace["block_release_t"][bi] = 0, t_start
 
-        with Timer("initial step size search (includes compile)", timings):
-            runners[(1, lik_on, nuis_on, False, False)] = make_runner(1, lik_on, nuis_on, False)
-            rng, step_size, step_size_nuis, first_trace = find_initial_step_size(
-                runners[(1, lik_on, nuis_on, False, False)],
-                rng,
-                positions,
-                inv_mass0,
-                t_start,
-                jj_dev,
-                t_release,
-                scene_mask,
-                as_dev,
-                initial_step_size=self.initial_step_size,
-                tune_nuis=nuis_on,
+        # State: x at the clean initial scene, z that scene noised to the first level, per chain
+        positions = jnp.tile(x0, (C, 1))
+        rng, key_start = jax.random.split(rng)
+        z = positions[:, scene_dev_idx] + float(rho[0]) * jax.random.normal(key_start, (C, n_scene), DTYPE)
+        log(f"x starts at the initial scene, z at that scene + N(0, {rho[0]:.3g}^2) in ln I per chain")
+        ll0 = np.asarray(plain_loglik(positions))
+        log(f"log likelihood of the initial state: {ll0[0]:.6g}")
+        if not np.all(np.isfinite(ll0)):
+            raise RuntimeError(f"{self.name}: non-finite log likelihood at the starting point")
+        step_x = np.full(C, float(self.initial_step_size))
+        step_n = np.full(C, float(self.initial_step_size))
+        step_hold = np.full(C, float(self.hold_initial_step_size))
+        rewarm_until = self.tether_rewarm_chunks
+        rewarm_nuis_until = self.tether_rewarm_chunks
+        warm_nuis_until = np.zeros(C, dtype=int)  # per chain: fast adaptation of the non-scene step until this chunk
+        inv_mass0_dev = as_dev(inv_mass0)
+        inv_mass_hold, hold_active = None, None
+        settle, scene_hat, z_saved = [], [], []
+        files.chains.unlink(missing_ok=True)
+        tpath, zpath = files.trace, files.path("tether_z.npz")
+
+        pacer = LevelPacer(n_levels, C, cycles // n_chunk, int(self.tether_pace_blocks), float(self.tether_pace_sigma))
+        # x's inverse mass in the joint move, per level: set from the chains' scenes when the first chain arrives
+        level_mass = {0: tether_scene_inverse_mass(curv_now, float(rho[0]), float(width[0]))}
+        level_steps = {}  # level -> (scene, non-scene) step sizes: the median over the chains last there
+        # the softening: every chain's extra likelihood variance is rho^2 diag(JJ^T) at its own level and its own scene
+        # (diag(JJ^T) goes as the flux squared, so it is taken at the chain's scene when it arrives at a level)
+        chain_jj = np.tile(np.asarray(jj_now, dtype=np.float64), (C, 1))
+        chain_extra = lambda: as_dev((rho[lev] ** 2)[:, None] * chain_jj)  # noqa: E731
+
+        def own_jj(chains):
+            """diag(J J^T) of each of `chains` at its own scene."""
+            xs = np.asarray(positions[:, scene_dev_idx], dtype=np.float64)[chains]
+            return np.stack([jac.jj_diag(np.exp(2.0 * x).reshape(pix.I.shape), scale0) for x in xs])
+
+        def save(step, t, in_tether):
+            save_chain_states(model, positions, group1, files.chains)
+            trace["saved_step"].append(step)
+            trace["saved_t"].append(t)
+            trace["saved_level"].append(pacer.level.copy() if in_tether else np.full(C, n_levels))
+            write_trace(tpath, trace)
+            # the Tweedie estimate of the clean scene: of z at its level in the tether phase, of x in the hold
+            y = positions.at[:, scene_dev_idx].set(z) if in_tether else positions
+            t_each = level_t[pacer.level] if in_tether else np.zeros(C)
+            scene_hat.append(np.asarray(tweedie_fn(y, as_dev(t_each)), dtype=np.float32))
+            np.savez(files.tweedie, scene_hat=np.stack(scene_hat), saved_step=np.array(trace["saved_step"]), saved_t=np.array(trace["saved_t"]))
+            if in_tether:
+                z_saved.append(np.asarray(z, dtype=np.float32).reshape((C,) + tuple(pix.I.shape)))
+                np.savez(zpath, z=np.stack(z_saved), saved_step=np.array(trace["saved_step"][: len(z_saved)]),
+                         saved_rho=np.array([float(sigma_fn(tt)) for tt in trace["saved_t"][: len(z_saved)]]),
+                         saved_level=np.array(trace["saved_level"][: len(z_saved)]), rho=rho)  # fmt: skip
+
+        def refresh_jacobian(s0, what):
+            """The scene curvature and diag(JJ^T) at the per-pixel median over chains of the squared scene
+            (the median, so that one chain's spike does not set the masses of all)."""
+            nonlocal curv_now, jj_now
+            I_sq = np.median(np.exp(2.0 * np.asarray(positions[:, scene_dev_idx], dtype=np.float64)), axis=0).reshape(pix.I.shape)
+            curv_new, jj_new = jacobian_terms(I_sq)
+            if not (np.all(np.isfinite(curv_new)) and np.all(np.isfinite(jj_new))):
+                log(f"WARNING: non-finite Jacobian terms at step {s0}; the previous ones are kept")
+                return
+            log(
+                f"Jacobian refreshed at step {s0} ({what}): scene curvature max {np.max(curv_now):.3g} -> {np.max(curv_new):.3g}, "
+                f"diag(JJ^T) median {np.median(jj_now):.3g} -> {np.median(jj_new):.3g}, max {np.max(jj_now):.3g} -> {np.max(jj_new):.3g}"
             )
-        # The starting point's log density, from the search's first trial step
-        # rather than a separate (separately compiled) evaluation: the density
-        # the runner logs is the state after that step, which is the start
-        # itself where the trial was rejected and an accepted step's end
-        # otherwise. A non-finite start shows either as a non-finite logged
-        # density or as log alpha = +inf (the kernel's recovery branch, which
-        # takes the first finite proposal); no valid state has either.
-        ll0, lp0 = (float(np.asarray(first_trace[k])[0, 0]) for k in ("loglik", "logprior"))
-        log(f"chain 0 after the first trial step at t={t_start:.3g}: log likelihood {ll0:.6g}, log prior {lp0:.6g}")
-        bad_start = ~np.isfinite(np.asarray(first_trace["logdensity"])[:, 0]) | np.isposinf(np.asarray(first_trace["log_alpha"])[:, 0])
-        if np.any(bad_start):
-            raise RuntimeError(
-                f"{self.name}: non-finite log density at the starting point of chains {np.where(bad_start)[0].tolist()}"
-            )
-        if C > 1:
-            # the chains start statistically alike, so one chain's search landing
-            # far from the others is a fluke of the single-step test (a first move
-            # from a bad spot is uphill and accepted at any step); the first chunk
-            # at a step too large by 10x makes one wild accepted jump that the
-            # chain never recovers from. Clip to a factor initial_step_clip of the median.
-            for arr in (step_size, step_size_nuis) if nuis_on else (step_size,):
-                med = float(np.median(arr))
-                np.clip(arr, med / self.initial_step_clip, med * self.initial_step_clip, out=arr)
+            curv_now, jj_now = curv_new, jj_new
+            trace["jj_diag"] = jj_new.astype(np.float32)
+            trace["mass_refresh_step"].append(s0)
+
         log(
-            f"initial step sizes {np.array2string(step_size, precision=3)}"
-            + (f", non-scene {np.array2string(step_size_nuis, precision=3)}" if nuis_on else "")
+            f"self-paced levels: a block is {n_chunk} cycles; a chain goes down when its log likelihood has not risen over "
+            f"{pacer.window} blocks (a level's band needs {pacer.quorum} chains); one more than {pacer.n_sigma:g} sigma below the band is let "
+            f"through, named, and judged at the end of the run; at most {cycles_txt} cycles per level and {tether_total} in all"
         )
-
-        # Tweedie estimate of the scene at every saved state, for the plots: the
-        # score is one prior gradient per chain, and saving it here is far cheaper
-        # than rebuilding the model to recompute it later.
-        tweedie_fn = jax.jit(jax.vmap(
-            lambda x, t: jnp.exp(x[scene_dev_idx] + sigma_fn(t) ** 2 * target.prior_grad(x, t)[scene_dev_idx]).reshape(pix.I.shape),
-            in_axes=(0, None),
-        ))  # fmt: skip
-        scene_hat = []
-
-        def denoised_intensity(x, t):
-            """exp of the scene the likelihood sees at t (Target.denoise), per chain (C, Hs, Ws)."""
-            I = tweedie_fn(x, t) if tweedie else jnp.exp(x[:, scene_dev_idx]).reshape((C,) + tuple(pix.I.shape))
-            if log_var_fn is not None:
-                I = I * jnp.exp(-0.5 * log_var_fn(t))
-            return np.asarray(I, dtype=np.float64)
-
-        def save_tweedie(t):
-            scene_hat.append(np.asarray(tweedie_fn(positions, float(t)), dtype=np.float32))
-            np.savez(files.tweedie, scene_hat=np.stack(scene_hat), saved_step=np.array(trace["saved_step"]),
-                     saved_t=np.array(trace["saved_t"]))  # fmt: skip
-
-        # Each save appends every chain's state to the chain file in one go,
-        # the chains as caskade's batch axis (one set_values and one append
-        # per save; chain by chain it cost as much as the sampling)
-        save_chain_states(model, positions, group1, files.chains)
-        trace["saved_step"].append(0)
-        trace["saved_t"].append(ts[0])
-        write_trace(tpath, trace)
-        save_tweedie(ts[0])
-        log(
-            f"schedule: {self.warmup_steps} warmup + {self.anneal_steps} anneal + {self.hold_steps} hold = {total} steps in {n_chunks} chunks"
-            + (
-                "; the anneal pauses at t="
-                + ", ".join(f"{ts[p]:.3f} (step {p}, {n} steps)" for p, n in zip(plateau_starts, trace["plateau_steps"]))
-                if len(plateau_starts)
-                else ""
-            )
-            + (
-                f"; {int(pred_chunks.sum())} ramp chunks run by the predictor alone (prior diffusion of the scene, eta={self.predictor_noise:g}"
-                + (f"; ramps starting above t={self.ramp_predictor_below:g} keep the corrector)" if self.ramp_predictor_below < t_start else ")")
-                if self.ramp_predictor_only
-                else ""
-            )
-        )
+        save(0, ts[0], True)
+        log(f"schedule: at most {tether_total} tether cycles + {self.hold_steps} hold = {total} steps in {n_chunks} chunks")
+        fmt = lambda a: np.array2string(np.asarray(a), precision=3)  # noqa: E731
+        adapt = lambda step, acc, warming: adapt_step_size(  # noqa: E731
+            step, acc, self.target_acceptance, self.acceptance_tol,
+            self.step_down_warmup if warming else self.step_down, self.step_up_warmup if warming else self.step_up,
+        )  # fmt: skip
 
         # Chunk loop
         # ----------------------------------------------------------------
-        for ci, (s0, s1) in enumerate(chunk_bounds):
-            n = s1 - s0
-            on_now = self._likelihood_on(s0, float(ts[s0]))
-            if on_now and not lik_on:
-                trace["likelihood_on_step"] = s0
-                step_size = step_size * self.likelihood_step_factor
-                rewarm_until = ci + self.rewarm_chunks
-                log(
-                    f"likelihood on at step {s0} (t={ts[s0]:.3f}); step size x{self.likelihood_step_factor:g} -> "
-                    f"{np.array2string(np.asarray(step_size), precision=3)}, warmup-rate adaptation for {self.rewarm_chunks} chunks"
-                )
-                ev_on = broaden_fn(float(ts[s0])) * jj_dev
-                ll_on = np.array(
-                    [
-                        float(log_lik(target.denoise(positions[c], float(ts[s0])), ev_on))
-                        for c in range(C)
-                    ]
-                )
-                log(
-                    f"  log likelihood of the prior-settled states: {np.array2string(ll_on, precision=4)}"
-                )
-                if not np.all(np.isfinite(ll_on)):
-                    log(
-                        "  WARNING: non-finite likelihood at the switch; the prior-only phase carried the scene out of the "
-                        "likelihood's range (float32 exp overflow) and the chain cannot recover from here"
-                    )
-            lik_on = on_now
-            if s0 == self.warmup_steps + self.anneal_total and self.hold_steps > 0:
-                step_size = step_size * self.hold_step_factor
-                step_size_nuis = step_size_nuis * self.hold_step_factor
-                log(
-                    f"hold starts: step size x{self.hold_step_factor:g} -> {np.array2string(np.asarray(step_size), precision=3)}"
-                    + (
-                        f", non-scene {np.array2string(np.asarray(step_size_nuis), precision=3)}"
-                        if nuis_on
-                        else ""
-                    )
-                )
-
-            # Block releases. Once the schedule reaches a block's earliest time its
-            # curvature is probed (every release_probe_every chunks); it is
-            # released when the curvature-based variance is below
-            # release_mass_ratio x the prior-width variance, or when the latest
-            # time is reached. The mass itself is fixed (inv_mass0).
-            t_chunk = float(ts[s1 - 1])
-            for bi, b in enumerate(blocks):
-                if b.released_chunk is not None or t_chunk > b.t_earliest or not lik_on:
-                    continue  # (nothing is released while the likelihood is off)
-                forced = t_chunk <= b.t_latest
-                due = (
-                    b.last_probe_chunk is None
-                    or ci - b.last_probe_chunk >= self.release_probe_every
-                )
-                if not (forced or due):
-                    continue
-                with Timer(f"release curvature {b.name}", timings, quiet=True) as tc:
-                    curvature = np.mean(
-                        [
-                            np.asarray(curvature_fns[b.name](positions[c], float(ts[s0]), jj_dev))
-                            for c in range(C)
-                        ],
-                        axis=0,
-                    )
-                b.last_probe_chunk = ci
-                var = release_inverse_mass(curvature, reference_var[b.idx])
-                constrained = curvature > 0
-                ratio = (
-                    float(np.median(var[constrained]) / np.median(reference_var[b.idx]))
-                    if constrained.any()
-                    else np.inf
-                )
-                trace["probe_block"].append(bi)
-                trace["probe_step"].append(s0)
-                trace["probe_ratio"].append(ratio)
-                summary = (
-                    f"curvature variance median {np.median(var[constrained]) if constrained.any() else np.nan:.3g} vs "
-                    f"prior-width {np.median(reference_var[b.idx]):.3g} (ratio {ratio:.3g}), "
-                    f"{int(np.sum(~constrained))} coords unconstrained, {tc.elapsed:.1f} s"
-                )
-                if forced or ratio < self.release_mass_ratio:
-                    b.released_chunk = ci
-                    trace["block_release_step"][bi] = s0
-                    trace["block_release_t"][bi] = ts[s0]
-                    t_release[b.idx[~flat[b.idx]]] = ts[
-                        s0
-                    ]  # active from this chunk on (template fluxes stay frozen)
-                    why = (
-                        "latest time reached"
-                        if forced and ratio >= self.release_mass_ratio
-                        else "criterion met"
-                    )
-                    if log_prior_nuisance is not None:
-                        rewarm_nuis_until = (
-                            ci + self.rewarm_chunks
-                        )  # re-tune the non-scene step quickly after every release
-                        nuis_on = True
-                        step_size_nuis = step_size_nuis * self.release_step_factor
-                        cut = f"non-scene step size x{self.release_step_factor:g} -> {np.array2string(np.asarray(step_size_nuis), precision=3)}"
-                    else:
-                        step_size = step_size * self.release_step_factor
-                        cut = f"step size x{self.release_step_factor:g} -> {np.array2string(np.asarray(step_size), precision=3)}"
-                    log(f"released {b.name} at step {s0} (t={ts[s0]:.3f}, {why}): {summary}; {cut}")
-                else:
-                    log(f"probed {b.name} at step {s0} (t={ts[s0]:.3f}), stays frozen: {summary}")
-
-            # Refresh of the mass matrix's scene part and of the Jacobian diagonal
-            # from the chains' current denoised scenes (mass_refresh): at the first
-            # chunk at or after each due step, never once the draws have started
-            due = False
-            while refresh_due and s0 >= refresh_due[0]:
-                refresh_due.pop(0)
-                due = True
-            if due and jac is not None and s0 < draws_from:
-                with Timer("mass / Jacobian refresh", timings, quiet=True):
-                    I_sq = np.median(denoised_intensity(positions, float(ts[s0])) ** 2, axis=0)
-                    curv_new = jac.curvature(I_sq, scale0).ravel()
-                    jj_new = jac.jj_diag(I_sq, scale0)
-                if not (np.all(np.isfinite(curv_new)) and np.all(np.isfinite(jj_new))):
-                    log(f"WARNING: non-finite Jacobian terms at step {s0}; the previous mass matrix and Jacobian diagonal are kept")
-                else:
-                    scene_old = inv_mass0[scene_idx]
-                    inv_mass0 = inv_mass0.copy()
-                    inv_mass0[scene_idx] = 1.0 / (np.maximum(curv_new, 0.0) + precision[scene_idx])
-                    inv_mass0_dev = as_dev(inv_mass0)
-                    jj_dev = as_dev(jj_new)
-                    trace["inv_mass0"], trace["jj_diag"] = inv_mass0.astype(np.float32), jj_new.astype(np.float32)
-                    trace["mass_refresh_step"].append(s0)
-                    log(
-                        f"mass matrix and Jacobian diagonal refreshed at step {s0} (t={ts[s0]:.3f}) from the chains' median squared "
-                        f"denoised scene: scene curvature max {np.max(curv_now):.3g} -> {np.max(curv_new):.3g} "
-                        f"(prior precision {np.max(precision[scene_idx]):.3g}), scene inv_mass0 median {np.median(scene_old):.3g} -> "
-                        f"{np.median(inv_mass0[scene_idx]):.3g}, min {np.min(inv_mass0[scene_idx]):.3g}; diag(JJ^T) median "
-                        f"{np.median(jj_now):.3g} -> {np.median(jj_new):.3g}, max {np.max(jj_now):.3g} -> {np.max(jj_new):.3g}"
-                    )
-                    curv_now, jj_now = curv_new, jj_new
-
-            pred_only = bool(pred_chunks[ci])  # a predictor-only ramp chunk
-            const_t = (not pred_only) and bool(np.all(ts_prev[s0:s1] == ts[s0:s1]))  # the target does not move: hold, plateau
-            rkey = (n, lik_on, nuis_on, pred_only, const_t)
-            if rkey not in runners:
-                runners[rkey] = make_runner(n, lik_on, nuis_on, pred_only, const_t)
-            rng, key = jax.random.split(rng)
-            with Timer("sampling", timings, quiet=True) as tm:
-                positions, ctrace = runners[rkey](
-                    jax.random.split(key, C), positions, as_dev(step_size), as_dev(step_size_nuis), inv_mass0_dev,
-                    as_dev(ts[s0:s1]), as_dev(ts_prev[s0:s1]), jj_dev, as_dev(t_release), scene_mask_dev,
-                )  # fmt: skip
+        ci = -1
+        while ci + 1 < len(chunk_bounds):  # the list is cut short when the chains finish the ladder early
+            ci += 1
+            s0, s1 = chunk_bounds[ci]
+            in_tether = s0 < tether_total
+            if in_tether:  # "t" of the trace follows the median chain
+                lev = pacer.level.copy()
+                ts[s0:s1] = trace["chunk_t"][ci] = float(np.median(level_t[lev]))
+                nuis_on = bool(np.any((float(level_t[lev].min()) <= t_release) & (scene_mask == 0)))
+            if s0 == tether_total:
+                # The hold starts from z, taken to the prior's smallest noise level by its reverse diffusion: z is a
+                # scene of the prior at the hold's own noise level by construction, whereas x carries a per-pixel
+                # scatter of the last level's tie width that the hold would first have to remove.
+                ll_x = np.asarray(plain_loglik(positions))
+                if level_t[-1] > 0:
+                    rng, key = jax.random.split(rng)
+                    with Timer("lower z", timings, quiet=True):
+                        z = lower(jax.random.split(key, C), positions, z, as_dev(np.full(C, level_t[-1])), as_dev(np.zeros(C)))
+                positions = positions.at[:, scene_dev_idx].set(z)
                 jax.block_until_ready(positions)
-            for k, v in ctrace.items():
-                trace[k][s0:s1] = np.asarray(v).T
+                log(f"the hold starts from z taken from rho {rho[-1]:.3g} to sigma_min by the prior's reverse diffusion: "
+                    f"plain log L of x {fmt(ll_x)} -> of z {fmt(np.asarray(plain_loglik(positions)))}")  # fmt: skip
+                # every block not yet released is released, and the scene mass is the posterior's at the chains' scenes
+                with Timer("mass / Jacobian refresh", timings, quiet=True):
+                    refresh_jacobian(s0, "hold start")
+                inv_mass0 = inv_mass0.copy()
+                inv_mass0[scene_idx] = 1.0 / (np.maximum(curv_now, 0.0) + precision[scene_idx])
+                trace["inv_mass0"] = inv_mass0.astype(np.float32)
+                inv_mass_hold = as_dev(inv_mass0 + self.mass_sigma_fraction * float(sigma_fn(0.0)) ** 2 * scene_mask)
+                for bi, b in enumerate(blocks):
+                    if b.released_chunk is None and np.isfinite(b.t_release):
+                        b.released_chunk = ci
+                        trace["block_release_step"][bi], trace["block_release_t"][bi] = s0, 0.0
+                        rewarm_nuis_until = ci + self.rewarm_chunks
+                        log(f"released {b.name} at the hold start")
+                hold_active = as_dev(0.0 <= t_release)
+                nuis_on = bool(np.any((0.0 <= t_release) & (scene_mask == 0)))
+                step_n = step_n * self.hold_step_factor
+                rewarm_until = ci + self.tether_rewarm_chunks
+                log(f"hold starts at step {s0}: scene inv_mass0 median {np.median(inv_mass0[scene_idx]):.3g}, min {np.min(inv_mass0[scene_idx]):.3g}; "
+                    f"scene step size {fmt(step_hold)}, non-scene {fmt(step_n)}")  # fmt: skip
+
+            rng, key = jax.random.split(rng)
+            keys = jax.random.split(key, C)
+            with Timer("sampling", timings, quiet=True) as tm:
+                if in_tether:
+                    positions, z, ctrace = tether_run(
+                        keys, positions, z, as_dev(step_x), as_dev(step_n), as_dev(np.stack([level_mass[k] for k in lev])),
+                        as_dev(inv_mass_z[lev]), inv_mass0_dev, as_dev(level_t[lev]), chain_extra(), as_dev(t_release), as_dev(shift[lev]),
+                    )  # fmt: skip
+                else:
+                    positions, ctrace = hold_run(keys, positions, as_dev(step_hold), as_dev(step_n), inv_mass_hold, hold_active)
+                jax.block_until_ready(positions)
+            for name, v in ctrace.items():
+                if name in trace:
+                    trace[name][s0:s1] = np.asarray(v).T
             trace["steps_done"] = s1
 
-            # Exact refresh of the released sky levels and point source fluxes
+            # linear refresh of the sky levels and fluxes that are free for every chain
             gibbs_acc = None
-            if gibbs_fn is not None and lik_on and not pred_only:
-                active = (t_chunk <= t_release[lin["idx"]]).astype(np.float64)
+            if gibbs_fn is not None:
+                t_high = float(level_t[lev].max()) if in_tether else 0.0
+                active = (t_high <= t_release[lin["idx"]]).astype(np.float64)
                 if active.any():
                     rng, key = jax.random.split(rng)
                     with Timer("linear gibbs", timings, quiet=True):
-                        positions, g_acc, c_mean, c_cov = gibbs_fn(
-                            jax.random.split(key, C), positions, t_chunk, jj_dev, as_dev(active)
-                        )
+                        extra = chain_extra() if in_tether else jnp.zeros((C, len(jj_now)), DTYPE)
+                        positions, g_acc, c_mean, c_cov = gibbs_fn(jax.random.split(key, C), positions, extra, as_dev(active))
                         jax.block_until_ready(positions)
                     gibbs_acc = np.asarray(g_acc)
-                    trace["gibbs_accept"][ci] = gibbs_acc
-                    trace["cond_mean"][ci] = np.asarray(c_mean)
-                    trace["cond_cov"][ci] = np.asarray(c_cov)
+                    trace["gibbs_accept"][ci], trace["cond_mean"][ci], trace["cond_cov"][ci] = gibbs_acc, np.asarray(c_mean), np.asarray(c_cov)
 
-            # Re-noise proposal: the Tweedie estimate noised back up to sigma_t
-            if renoise_fns and s1 % self.renoise_every == 0 and s1 < hold_start and t_chunk > 0 and not pred_only:
-                rng, key = jax.random.split(rng)
-                with Timer("renoise", timings, quiet=True):
-                    positions, rn_acc, rn_la, _, rn_parts = renoise_fns[lik_on](
-                        jax.random.split(key, C), positions, t_chunk, jj_dev
-                    )
-                    jax.block_until_ready(positions)
-                rn_acc, rn_la, rn_parts = np.asarray(rn_acc), np.asarray(rn_la), np.asarray(rn_parts)
-                trace["renoise_step"].append(s1)
-                trace["renoise_accept"].append(rn_acc)
-                trace["renoise_log_alpha"].append(rn_la)
-                trace["renoise_parts"].append(rn_parts)
-                log(
-                    f"re-noise proposal at step {s1} (t={t_chunk:.3f}): accepted {np.array2string(rn_acc.astype(int))}, "
-                    f"log alpha {np.array2string(rn_la, precision=0)} = likelihood {np.array2string(rn_parts[:, 0], precision=0)} "
-                    f"+ prior {np.array2string(rn_parts[:, 1], precision=0)} + proposal ratio {np.array2string(rn_parts[:, 2], precision=0)}"
-                )
-
-            # Diagnostics at the end of the chunk, with the parameters used in it;
-            # the log density is that of the state the chunk ends on (after the
-            # Gibbs refresh and the re-noise move), which is what the restart check
-            # below compares. A predictor-only ramp chunk is plain prior diffusion:
-            # the likelihood of its noised scene tells nothing, so it is not evaluated
-            # (scores, chunk_logdensity and chunk_loglik stay nan there)
-            if pred_only:
-                scores = np.full((C, len(SCORE_FIELDS)), np.nan)
-                logp_end = ll_end = np.full(C, np.nan)
+            # diagnostics at the end of the chunk
+            ll_end = np.asarray(plain_loglik(positions))
+            trace["chunk_loglik"][ci] = ll_end
+            if in_tether:
+                trace["chunk_logdensity"][ci] = np.asarray(ctrace["logdensity"])[:, -1]
+                trace["step_size"][ci] = step_x
             else:
                 with Timer("scores", timings, quiet=True):
-                    scores, logp_post = score_fns[lik_on](
-                        positions, t_chunk, jj_dev, as_dev(inv_mass_at(t_chunk))
-                    )
-                    scores, logp_end = np.asarray(scores), np.asarray(logp_post)
-                ll_end = np.asarray(ctrace["loglik"])[:, -1]
-            trace["scores"][ci] = scores
-            trace["chunk_logdensity"][ci] = logp_end
-            trace["chunk_loglik"][ci] = ll_end
-            trace["step_size"][ci] = step_size
+                    scores, logp_end = score_fn(positions, inv_mass_hold)
+                trace["scores"][ci], trace["chunk_logdensity"][ci] = np.asarray(scores), np.asarray(logp_end)
+                trace["step_size"][ci] = step_hold
+            trace["step_size_nuis"][ci] = step_n if nuis_on else np.nan
 
-            # Step size adaptation for the next chunk (until the draws start)
-            acceptance = np.asarray(ctrace["accept_prob"]).mean(axis=1)
-            acceptance_nuis = (
-                np.nanmean(np.asarray(ctrace["accept_prob_nuis"]), axis=1) if nuis_on and not pred_only else None
-            )
-            used = np.array(step_size, dtype=float), np.array(step_size_nuis, dtype=float)  # the step sizes this chunk ran with
-            adapting = s1 < draws_from
-            if adapting and not pred_only:  # (a predictor-only chunk has no acceptance to adapt on)
-                warming = s1 <= self.warmup_steps or ci < rewarm_until
-                step_size = adapt_step_size(
-                    step_size, acceptance, self.target_acceptance, self.acceptance_tol,
-                    self.step_down_warmup if warming else self.step_down, self.step_up_warmup if warming else self.step_up,
-                )  # fmt: skip
-                if nuis_on:
-                    warming_nuis = s1 <= self.warmup_steps or ci < rewarm_nuis_until
-                    step_size_nuis = adapt_step_size(
-                        step_size_nuis, acceptance_nuis, self.target_acceptance, self.acceptance_tol,
-                        self.step_down_warmup if warming_nuis else self.step_down, self.step_up_warmup if warming_nuis else self.step_up,
-                    )  # fmt: skip
-            trace["step_size_nuis"][ci] = step_size_nuis if nuis_on else np.nan
-            if hold_start < s1 <= draws_from and not pred_only:
-                settle.append((used[0], acceptance, used[1], acceptance_nuis))
-            if s1 == draws_from:
+            # step size adaptation for the next chunk (until the draws start)
+            acc_x = np.asarray(ctrace["accept_prob"]).mean(axis=1)
+            acc_n = np.nanmean(np.asarray(ctrace["accept_prob_nuis"]), axis=1) if nuis_on else None
+            used = np.array(step_hold, dtype=float), np.array(step_n, dtype=float)
+            if s1 < draws_from:
+                warming = ci < rewarm_until
+                if in_tether:
+                    step_x = adapt(step_x, acc_x, warming)
+                else:
+                    step_hold = adapt(step_hold, acc_x, warming)
+                if nuis_on and in_tether:
+                    acc_n = np.where(np.isfinite(acc_n), acc_n, self.target_acceptance)  # no free non-scene coordinate at that chain's level
+                    step_n = np.where((ci < warm_nuis_until) | (ci < rewarm_nuis_until), adapt(step_n, acc_n, True), adapt(step_n, acc_n, False))
+                elif nuis_on:
+                    step_n = adapt(step_n, acc_n, ci < rewarm_nuis_until)
+            if tether_total < s1 <= draws_from:
+                settle.append((used[0], acc_x, used[1], acc_n))
+            if s1 == draws_from and s1 > tether_total:
                 recent = settle[-self.hold_settle_chunks :] if self.hold_settle_chunks else []
                 if recent:
-                    held = step_size, step_size_nuis
-                    step_size = settled_step_size([r[0] for r in recent], [r[1] for r in recent], step_size, self.target_acceptance, self.acceptance_tol)
-                    if nuis_on:
-                        step_size_nuis = settled_step_size([r[2] for r in recent], [r[3] for r in recent], step_size_nuis, self.target_acceptance, self.acceptance_tol)  # fmt: skip
-                    log(
-                        f"step sizes settled on the median of those that reached the target over the last {len(recent)} chunks: "
-                        f"x{np.array2string(np.asarray(step_size) / np.asarray(held[0]), precision=2)} of the adapted value"
-                        + (f", non-scene x{np.array2string(np.asarray(step_size_nuis) / np.asarray(held[1]), precision=2)}" if nuis_on else "")
-                    )
-                log(
-                    f"step sizes frozen at step {s1}: {np.array2string(np.asarray(step_size), precision=3)}"
-                    + (
-                        f", non-scene {np.array2string(np.asarray(step_size_nuis), precision=3)}"
-                        if nuis_on
-                        else ""
-                    )
-                    + "; no more adaptation or restarts, the states saved from here on are the posterior draws"
-                )
+                    step_hold = settled_step_size([r[0] for r in recent], [r[1] for r in recent], step_hold, self.target_acceptance, self.acceptance_tol)
+                    if nuis_on and all(r[3] is not None for r in recent):
+                        step_n = settled_step_size([r[2] for r in recent], [r[3] for r in recent], step_n, self.target_acceptance, self.acceptance_tol)
+                log(f"step sizes frozen at step {s1}: {fmt(step_hold)}, non-scene {fmt(step_n)}; the states saved from here on are the posterior draws")
 
-            # Chains lagging on the likelihood are proposed the top chain's state
-            # (Metropolis on the full density; until the draws start; not after a
-            # predictor-only ramp chunk, whose likelihood is not evaluated)
-            if self.restart_lagging_chains and C > 1 and adapting and lik_on and not pred_only and t_chunk <= self.restart_from_t:
-                lagging, lag_chunks = lagging_chains(ll_end, lag_chunks, self.restart_loglik_gap, self.restart_chunks)
-                if lagging.any():
-                    best = int(np.argmax(ll_end))
-                    rng, key = jax.random.split(rng)
-                    u = np.asarray(jax.random.uniform(key, (C,)))
-                    taken = np.zeros(C, dtype=bool)
-                    outcome = []
-                    for c in np.where(lagging)[0]:
-                        accepted, log_alpha = accept_copy(logp_end[best], logp_end[c], u[c])
-                        taken[c] = accepted
-                        trace["restart_step"].append(s1)
-                        trace["restart_chain"].append(int(c))
-                        trace["restart_source"].append(best)
-                        trace["restart_reason"].append("lagging")
-                        trace["restart_accept"].append(accepted)
-                        trace["restart_log_alpha"].append(log_alpha)
-                        outcome.append(
-                            f"chain {int(c)}: likelihood {ll_end[best] - ll_end[c]:.0f} behind, log density ratio {log_alpha:+.0f}, "
-                            + ("copied" if accepted else "kept its state")
-                        )
-                    if taken.any():
-                        positions = positions.at[jnp.asarray(np.where(taken)[0])].set(positions[best])
-                        step_size = np.where(taken, step_size[best], step_size)
-                        step_size_nuis = np.where(taken, step_size_nuis[best], step_size_nuis)
-                        logp_end = np.where(taken, logp_end[best], logp_end)
-                        trace["chunk_logdensity"][ci] = logp_end
-                    log(
-                        f"log-likelihood more than {self.restart_loglik_gap:g} below chain {best}'s for {self.restart_chunks} chunks at step {s1} "
-                        f"[{self.phase_of(s1)}], proposed chain {best}'s state and step sizes: " + "; ".join(outcome)
-                    )
-            else:
-                lag_chunks[:] = 0
+            # self-pacing: every chain's block goes to the pacer, and the chains it sends down are moved
+            pace_note = ""
+            if in_tether:
+                trace["chunk_level"][ci] = lev
+                for k in np.unique(lev):  # the step sizes a chain arriving at this level later starts from
+                    level_steps[int(k)] = tuple(float(np.median(a[lev == k])) for a in (step_x, step_n))
+                events = pacer.update(ll_end)
+                end_now = s1 == tether_total or (bool(pacer.done.all()) and s1 % self.save_every == 0)
+                if end_now and not pacer.done.all():  # out of time: the stragglers go straight to the last level
+                    late = np.flatnonzero(~pacer.done)
+                    log(f"  WARNING: the tether phase is at its longest ({tether_total} cycles) with chain(s) {late.tolist()} not finished "
+                        f"(levels {(pacer.level[late] + 1).tolist()} of {n_levels}); they are taken to the last level as they are")  # fmt: skip
+                    events = [e for e in events if e[0] not in late] + [(int(c), int(lev[c]), n_levels - 1, "down: OUT OF TIME") for c in late if lev[c] < n_levels - 1]
+                    pacer.level[late], pacer.flagged[late], pacer.done[late] = n_levels - 1, True, True
+                for c, a, b, why in events:
+                    trace["pace_step"].append(s1); trace["pace_chain"].append(int(c)); trace["pace_from"].append(int(a))
+                    trace["pace_to"].append(int(b)); trace["pace_reason"].append(why)
+                    log(f"  chain {c}: level {a + 1} (rho {rho[a]:.3g}) -> " + (f"level {b + 1} (rho {rho[b]:.3g})" if b < n_levels else "finished") + f"; {why}")
+                moved = [(c, a, b) for c, a, b, _ in events if b < n_levels and b != a]
+                if moved:
+                    new_levels = sorted({b for _, _, b in moved} - set(level_mass))
+                    for k in new_levels:  # the first chain to reach a level sets its mass matrix (and frees what is released there)
+                        with Timer("mass / Jacobian refresh", timings, quiet=True):
+                            refresh_jacobian(s1, f"first chain at level {k + 1}, rho {rho[k]:.3g}")
+                        level_mass[k] = tether_scene_inverse_mass(curv_now, float(rho[k]), float(width[k]))
+                        for bi, b_ in enumerate(blocks):
+                            if b_.released_chunk is None and level_t[k] <= b_.t_release:
+                                b_.released_chunk = ci + 1
+                                trace["block_release_step"][bi], trace["block_release_t"][bi] = s1, level_t[k]
+                                log(f"released {b_.name} at step {s1} for the chains at level {k + 1} or below (t={level_t[k]:.3f}, rho {rho[k]:.3g})")
+                    # z down by the prior's reverse diffusion (the chains that stay get a dummy pair of levels and are not touched)
+                    t_from, t_to, going_down = np.full(C, level_t[0]), np.full(C, level_t[min(1, n_levels - 1)]), np.zeros(C, bool)
+                    for c, a, b in moved:
+                        t_from[c], t_to[c], going_down[c] = level_t[a], level_t[b], True
+                        if b in level_steps and b not in new_levels:
+                            step_x[c], step_n[c] = level_steps[b]
+                        elif any(level_t[b] <= b_.t_release < level_t[a] for b_ in blocks):  # a block is freed for this chain
+                            step_n[c] *= self.release_step_factor
+                            warm_nuis_until[c] = ci + 1 + self.rewarm_chunks
+                    rng, key_d, _ = jax.random.split(rng, 3)
+                    with Timer("lower z", timings, quiet=True):
+                        z_low = lower(jax.random.split(key_d, C), positions, z, as_dev(t_from), as_dev(t_to))
+                        z = jnp.where(jnp.asarray(going_down)[:, None], z_low, z)
+                        jax.block_until_ready(z)
+                    which = np.flatnonzero(going_down)  # their softening follows their own scene to the new level
+                    with Timer("mass / Jacobian refresh", timings, quiet=True):
+                        new_jj = own_jj(which)
+                        ok = np.all(np.isfinite(new_jj), axis=1)
+                        chain_jj[which[ok]] = new_jj[ok]
+                counts = np.bincount(pacer.level[~pacer.done], minlength=n_levels)
+                pace_note = (f" | chains per level {counts.tolist()} + {int(pacer.done.sum())} finished; band median "
+                             f"{fmt(pacer.band[:, 0])} sigma {fmt(pacer.band[:, 1])}; block noise {fmt(pacer.noise)}")  # fmt: skip
+                if end_now:
+                    cut = tether_total - s1  # the cycles of the schedule that were not needed: taken out of the trace
+                    if cut > 0:
+                        n_cut = cut // n_chunk
+                        for name in ("t", "divergent", "divergent_nuis") + TETHER_TRACE:
+                            trace[name] = np.delete(trace[name], np.s_[s1:tether_total], axis=0)
+                        for name in ("chunk_t", "step_size", "step_size_nuis", "scores", "chunk_logdensity", "chunk_loglik",
+                                     "gibbs_accept", "cond_mean", "cond_cov", "chunk_level"):  # fmt: skip
+                            if name in trace:
+                                trace[name] = np.delete(trace[name], np.s_[ci + 1 : ci + 1 + n_cut], axis=0)
+                        ts = trace["t"]
+                        chunk_bounds[ci + 1 :] = [(a - cut, b - cut) for a, b in chunk_bounds[ci + 1 + n_cut :]]
+                        trace["chunk_step"] = np.array([e for _, e in chunk_bounds])
+                        tether_total, total, draws_from, n_chunks = s1, total - cut, draws_from - cut, len(chunk_bounds)
+                        trace["anneal_steps"], trace["draws_from_step"] = tether_total, draws_from
+                    median_level = np.median(trace["chunk_level"][: ci + 1], axis=1)
+                    starts = np.array([int(np.argmax(median_level >= k)) * n_chunk if np.any(median_level >= k) else tether_total for k in range(n_levels)])
+                    trace["plateau_step"], trace["plateau_steps"] = starts, np.diff(np.append(starts, tether_total))  # the median chain's levels
+                    log(f"every chain has finished the ladder at step {s1}: the tether phase took {s1} of the schedule's {s1 + cut} cycles; "
+                        f"let through {np.flatnonzero(pacer.flagged).tolist()}")  # fmt: skip
 
-            # Save model states
             if s1 % self.save_every == 0 or s1 == total:
                 with Timer("save state", timings, quiet=True):
-                    save_chain_states(model, positions, group1, files.chains)
-                    trace["saved_step"].append(s1)
-                    trace["saved_t"].append(ts[s1 - 1])
-                    write_trace(tpath, trace)
-                    save_tweedie(ts[s1 - 1])
+                    save(s1, ts[s1 - 1], in_tether)
 
-            # Report
-            lik_over_prior = (
-                scores[:, SCORE_FIELDS.index("lik_mnorm_scene")]
-                / scores[:, SCORE_FIELDS.index("prior_mnorm_scene")]
-            )
-            n_div = int(np.asarray(ctrace["divergent"]).sum())
-            pred = np.asarray(ctrace["predictor_rms"]).mean(axis=1)
-            fmt = lambda a: np.array2string(np.asarray(a), precision=3)  # noqa: E731
-            log(
-                f"step {s1}/{total} t={t_chunk:.3f} [{self.phase_of(s1)}] {tm.elapsed:.1f} s | "
-                f"acc {fmt(acceptance)} | eps {fmt(step_size)} | pred rms {fmt(pred)} | "
-                + (
-                    f"log prior {fmt(np.asarray(ctrace['logprior'])[:, -1])} | div {n_div}"  # the ramps evaluate no likelihood
-                    if pred_only
-                    else f"logp {fmt(np.asarray(ctrace['logdensity'])[:, -1])} | div {n_div} | scene score lik/prior {fmt(lik_over_prior)}"
+            if in_tether:
+                rms = np.sqrt(-2.0 * np.asarray(ctrace["logtie"])[:, -1] / n_scene)  # rms of (x - what it is tied to) / the tie's width
+                log(
+                    f"step {s1}/{total} levels {(lev + 1).tolist()} [tether] {tm.elapsed:.1f} s | plain log L {fmt(ll_end)} | "
+                    f"acc {fmt(acc_x)} eps {fmt(step_x)} | rms tie residual / width {fmt(rms)}"
+                    + (f" | nuis acc {fmt(acc_n)} eps {fmt(step_n)}" if nuis_on else "")
+                    + (f" | gibbs acc {fmt(gibbs_acc)}" if gibbs_acc is not None else "")
+                    + pace_note
                 )
-                + (
-                    f" | nuis acc {fmt(acceptance_nuis)} eps {fmt(step_size_nuis)}"
-                    if nuis_on
-                    else ""
+            else:
+                log(
+                    f"step {s1}/{total} t=0 [hold] {tm.elapsed:.1f} s | acc {fmt(acc_x)} | eps {fmt(step_hold)} | "
+                    f"logp {fmt(np.asarray(ctrace['logdensity'])[:, -1])} | log L {fmt(ll_end)}"
+                    + (f" | nuis acc {fmt(acc_n)} eps {fmt(step_n)}" if nuis_on else "")
+                    + (f" | gibbs acc {fmt(gibbs_acc)}" if gibbs_acc is not None else "")
                 )
-                + (f" | gibbs acc {fmt(gibbs_acc)}" if gibbs_acc is not None else "")
-            )
-            if not np.all(np.isfinite(np.asarray(ctrace["logprior" if pred_only else "logdensity"]))):
+            if not np.all(np.isfinite(np.asarray(ctrace["logdensity"]))):
                 log("  WARNING: non-finite log density in this chunk")
-            for c in np.where(acceptance < self.stuck_acceptance)[0]:
-                log(f"  WARNING: chain {c} looks stuck (acceptance {acceptance[c]:.3f})")
-            for c in np.where(step_size < self.min_step_size)[0]:
-                log(f"  WARNING: chain {c} step size collapsed to {step_size[c]:.3g}")
+            for c in np.where(acc_x < self.stuck_acceptance)[0]:
+                log(f"  WARNING: chain {c} looks stuck (acceptance {acc_x[c]:.3f})")
+
+        # A chain that ends the run far below the others is marked; nothing is removed
+        ll_draw = trace["loglik"][draws_from:total] if total > draws_from else trace["chunk_loglik"][-1:]
+        stat = np.asarray(ll_draw, dtype=np.float64).mean(axis=0)
+        med, sig = float(np.median(stat)), _robust_sigma(stat)
+        low = (stat - med) / max(sig, 1e-300) if sig > 0 else np.zeros(C)
+        clipped = low < -float(self.tether_pace_sigma)
+        trace["chain_low_sigma"], trace["chain_clipped"], trace["pace_let_through"] = low, clipped, pacer.flagged.copy()
+        write_trace(tpath, trace)
+        through = np.flatnonzero(pacer.flagged)
+        log(f"end of the run: log L over the draws, median {med:.1f}, robust sigma {sig:.2f} over the chains; per chain {fmt(low)} sigma. "
+            + (f"CLIPPED (more than {float(self.tether_pace_sigma):g} sigma low): chain(s) {np.flatnonzero(clipped).tolist()}" if clipped.any() else "No chain is clipped")
+            + (f"; let through low in the tether: {through.tolist()}, of which healed {[int(c) for c in through if not clipped[c]]}" if len(through) else ""))  # fmt: skip
 
         save_json(files.timings, timings)
-        try:  # peak device memory of the run (None on CPU)
+        try:
             stats = jax.devices()[0].memory_stats()
             if stats and "peak_bytes_in_use" in stats:
                 timings["peak_device_memory_GB"] = stats["peak_bytes_in_use"] / 1e9
                 save_json(files.timings, timings)
-                log(f"peak device memory {stats['peak_bytes_in_use'] / 1e9:.2f} GB ({self.num_chains} chains)")
+                log(f"peak device memory {stats['peak_bytes_in_use'] / 1e9:.2f} GB ({C} chains)")
         except Exception:  # noqa: BLE001
             pass
-        log(f"finished {self.name}; total {sum(timings.values()) / 60:.1f} min")
+        log(f"finished {self.name}; total {sum(v for v in timings.values() if isinstance(v, (int, float))) / 60:.1f} min")
         return trace
 
     # Products, plots and diagnostics
@@ -2101,4 +1420,4 @@ class Novamac:
         return f"Novamac({self.name!r}: {self.n_images} images, {self.n_sources} source(s), out_dir={str(self.files.out_dir)!r})"
 
 
-__all__ = ["Novamac", "Path"]
+__all__ = ["Novamac"]
