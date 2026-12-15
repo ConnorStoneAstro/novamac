@@ -17,6 +17,7 @@ import numpy as np
 
 from ._backend import DTYPE
 from .hmc import block_indices, flat_index, make_gauss_newton_fn, sampler_sde
+from .psf import psf_params
 from .utils import log
 
 
@@ -64,7 +65,13 @@ def parameter_blocks(model, release_t):
     their t_release (a block it does not name is free from the start). Blocks
     without coordinates are left out."""
     pix = model.models.pixelated_batch_model.model
-    psf, sky = pix.psf, model.models.sky_batch_model.model
+    sky = model.models.sky_batch_model.model
+    if model.meta.psf_kind == "basis":  # one group per mode: the coefficients of a mode, one per image
+        coef = psf_params(model)["coef"]
+        psf_groups = [np.array([i for i, (p, ix) in enumerate(flat_index(model)) if p is coef and ix[-1] == k], dtype=int)
+                      for k in range(np.shape(model.meta.psf_coef0)[1])]  # fmt: skip
+    else:
+        psf_groups = [block_indices(model, [p]) for p in psf_params(model).values()]
     crtan = [t.crtan for t in model.target.images]
     ps = [model.models[f"ps_batch_model_{p}"].model for p in range(model.meta.shapes["P"])]
     groups = {
@@ -73,7 +80,7 @@ def parameter_blocks(model, release_t):
         "alignment": [block_indices(model, crtan, element=(k,)) for k in range(2)],
         "ps_flux": [block_indices(model, [m.flux.allflux]) for m in ps],
         "ps_center": [[i] for m in ps for i in block_indices(model, [m.center])],
-        "psf": [block_indices(model, [p]) for p in (psf.n, psf.Rd.fwhm, psf.q.e1, psf.q.e2)],
+        "psf": psf_groups,
     }
     unknown = set(release_t) - set(groups)
     if unknown:
@@ -249,7 +256,8 @@ def prior_precision(model, weight, mask):
     widths = model.meta.prior_widths
     sigma_min = float(sampler_sde(model).sigma_min)
     pix = model.models.pixelated_batch_model.model
-    psf, sky = pix.psf, model.models.sky_batch_model.model
+    sky = model.models.sky_batch_model.model
+    psf = psf_params(model)
     is_template = np.asarray(model.meta.is_template, dtype=bool)
     unmasked_weight = np.sum(np.asarray(weight) * ~np.asarray(mask, dtype=bool), axis=(1, 2))
 
@@ -258,15 +266,19 @@ def prior_precision(model, weight, mask):
     rules = {
         id(pix.I.logI): (1.0 / sigma_min**2, sigma_min**2),  # the prior at sigma_min is at most this curved
         id(pix.scale): (0.0 if scale_w is None else 1.0 / scale_w**2, 1.0 if scale_w is None else scale_w**2),
-        id(psf.n): (1.0 / widths["psf_n"] ** 2, widths["psf_n"] ** 2),
-        id(psf.Rd.fwhm): (1.0 / widths["psf_fwhm"] ** 2, widths["psf_fwhm"] ** 2),  # log-transformed: relative width
-        id(psf.q.e1): (1.0 / widths["psf_e"] ** 2, widths["psf_e"] ** 2),
-        id(psf.q.e2): (1.0 / widths["psf_e"] ** 2, widths["psf_e"] ** 2),
         id(sky.I0): lambda idx: (
             (0.0, 1.0 / unmasked_weight[idx[0] if idx else 0]) if sky_w is None
             else (1.0 / sky_w[idx[0] if idx else 0] ** 2, sky_w[idx[0] if idx else 0] ** 2)
         ),
     }
+    if model.meta.psf_kind == "basis":
+        basis_w = np.asarray(widths["psf_basis"], dtype=float)  # (K,): one width per mode
+        rules[id(psf["coef"])] = lambda idx: (1.0 / basis_w[idx[-1]] ** 2, basis_w[idx[-1]] ** 2)
+    else:
+        rules[id(psf["n"])] = (1.0 / widths["psf_n"] ** 2, widths["psf_n"] ** 2)
+        rules[id(psf["fwhm"])] = (1.0 / widths["psf_fwhm"] ** 2, widths["psf_fwhm"] ** 2)  # log-transformed: relative width
+        rules[id(psf["e1"])] = (1.0 / widths["psf_e"] ** 2, widths["psf_e"] ** 2)
+        rules[id(psf["e2"])] = (1.0 / widths["psf_e"] ** 2, widths["psf_e"] ** 2)
     for target in model.target.images:
         rules[id(target.crtan)] = (1.0 / widths["wcs"] ** 2, widths["wcs"] ** 2)
     flux_params = set()

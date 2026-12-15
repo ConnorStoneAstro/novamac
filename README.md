@@ -59,6 +59,18 @@ to each (`novamac.psf`) and returns the four parameter arrays, or pass
 `psf_images=` to `Novamac` directly. Rd is in pixels of the data, as
 AstroPhot's PSF models have it.
 
+The Moffat is one of two PSF representations. The other is a basis PSF,
+for an instrument with a library of PSF models to build a basis from (a
+mean image and a few modes, e.g. the leading principal components of
+Rubin's Piff models): pass `psf_basis=` with `psf_images=`, the pipeline's
+PSF model at the transient for each epoch on the data's pixel grid. Each
+image is projected onto the basis and the PSF of an epoch is
+`mean + sum_k c_k mode_k`, with the coefficients sampled under a Gaussian
+prior centred on the projection (`prior_widths["psf_basis"]`, one width or
+one per mode, which has no default). The images are effective PSFs (the
+pixel's response included); `novamac.psf` describes how they are converted
+for a render that works finer than the data.
+
 Everything the inference needs is given at construction; reading a
 particular survey's data and preparing it (cutting cutouts, calibrations,
 units) stays outside the package. Optional inputs are estimated from the data
@@ -110,6 +122,7 @@ data.
 | `sampler.py` | parameter blocks and their release, prior energy offset, mass matrix, chain-file writers |
 | `ddsum.py` | double-float sums in float32, so the acceptance test of an HMC transition does not depend on how the log density's terms are added up |
 | `jacobian.py` | the analytic curvature and Jacobian diagonal of the scene that the masses and the softened likelihood use |
+| `psf.py` | the two PSF representations: Moffat parameters from PSF images; the basis PSF (loading a basis, projecting PSF images onto it, the fine images of the render) |
 | `init_scene.py` | the initial estimates from the data: drizzle stack, soft threshold, the prior's flux transform, border sky, initial fluxes; the AstroPhot array convention |
 | `products.py` | the files a run writes and their readers |
 | `plots.py`, `diagnostics.py` | figures and post-mortems from the products |

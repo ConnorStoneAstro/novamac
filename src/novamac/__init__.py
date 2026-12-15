@@ -18,7 +18,16 @@ from .utils import get_fluxes, log, enable_console_logging
 from . import host_prior
 from . import init_scene, hmc, tether, products, plots, diagnostics
 from .inference import Novamac
-from .psf import fit_moffat_psf, fit_moffat_psfs, moffat_to_shape, shape_to_moffat
+from .psf import (
+    basis_psf_images,
+    fine_psf_images,
+    fit_moffat_psf,
+    fit_moffat_psfs,
+    load_psf_basis,
+    moffat_to_shape,
+    project_psf,
+    shape_to_moffat,
+)
 
 _backend.configure()  # after AstroPhot (which turns x64 on at import)
 
@@ -28,6 +37,10 @@ __all__ = (
     "fit_moffat_psfs",
     "moffat_to_shape",
     "shape_to_moffat",
+    "load_psf_basis",
+    "project_psf",
+    "basis_psf_images",
+    "fine_psf_images",
     "build_likelihood",
     "build_prior",
     "build_posterior",

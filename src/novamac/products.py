@@ -282,18 +282,25 @@ def read_param_history(h5, suffix, n_chains=None):
     return value
 
 
-# Where the chain file keeps the PSF of each image: the sampled coordinates
-# (psf.moffat_to_shape; caskade files a parameter under the first node that
-# links it, so n, fwhm, e1 and e2 sit below one of the Moffat pointers) and
-# the Moffat parameters the model renders, saved as evaluated pointers.
+# Where the chain file keeps the PSF of each image. Moffat: the sampled
+# coordinates (psf.moffat_to_shape; caskade files a parameter under the first
+# node that links it, so n, fwhm, e1 and e2 sit below one of the Moffat
+# pointers) and the Moffat parameters the model renders, saved as evaluated
+# pointers. Basis PSF: the coefficients, below the weights pointer.
 PSF_DATASETS = {"n": "/n/value", "fwhm": "/fwhm/value", "e1": "/e1/value", "e2": "/e2/value",
                 "Rd": "_psf/Rd/value", "q": "_psf/q/value", "PA": "_psf/PA/value"}  # fmt: skip
+PSF_BASIS_DATASETS = {"coef": "/coef/value"}
 
 
 def read_psf_history(h5, n_chains=None):
     """All saved states of the PSF parameters, {name: read_param_history}:
-    the sampled n, fwhm, e1, e2 and the Moffat Rd, q, PA they give."""
-    return {k: read_param_history(h5, suffix, n_chains) for k, suffix in PSF_DATASETS.items()}
+    for the Moffat the sampled n, fwhm, e1, e2 and the Rd, q, PA they give
+    (one value per image); for the basis PSF the coefficients `coef` (K per
+    image)."""
+    found = []
+    h5.visititems(lambda name, obj: found.append(name) if name.endswith(PSF_BASIS_DATASETS["coef"]) else None)
+    datasets = PSF_BASIS_DATASETS if found else PSF_DATASETS
+    return {k: read_param_history(h5, suffix, n_chains) for k, suffix in datasets.items()}
 
 
 def read_scene_history(h5):

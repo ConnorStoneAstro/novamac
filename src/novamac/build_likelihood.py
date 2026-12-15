@@ -5,7 +5,7 @@ import astrophot as ap
 import jax.numpy as jnp
 
 from .ddsum import dd_sum
-from .psf import moffat_to_shape, shape_to_moffat
+from .psf import fine_psf_images, moffat_to_shape, shape_to_moffat
 
 
 def build_likelihood(
@@ -39,6 +39,8 @@ def build_likelihood(
     ps_upsample: int = None,  # ()
     noise_floor: np.ndarray = None,  # (N,)
     noise_gain: np.ndarray = None,  # (N,)
+    psf_basis: dict = None,  # mean (Hp, Wp), modes (K, Hp, Wp)
+    psf_coef: np.ndarray = None,  # (N, K)
 ):
     """
     Shape legend:
@@ -66,6 +68,7 @@ def build_likelihood(
     - psf_Rd: The Moffat PSF scale radius Rd for each image (N,)
     - psf_q: The Moffat PSF axis ratio q for each image (N,)
     - psf_PA: The Moffat PSF position angle PA for each image (N,)
+      (the four Moffat parameters are not used with psf_basis and may be None)
     - psf_upsample: The PSF upsample factor, 1 means same pixelscale as data, 2 means twice the resolution (pixelscale / 2).
       It is the resolution of the whole render: the scene is sampled on that grid, convolved with the PSF image there
       and binned to the data pixels.
@@ -101,6 +104,10 @@ def build_likelihood(
       correlated with the pixel's own noise, which biases a fit that uses it as fixed weights; the model's variance
       is not. `var` / `weight` then only mark the bad pixels, set the reference of the log-variance term and serve
       the setup estimates (initial values, mass).
+    - psf_basis, psf_coef: The basis PSF in place of the Moffat (psf.py): the dict of the mean image (Hp, Wp) and the
+      modes (K, Hp, Wp), effective PSFs on the data's pixel grid, and the initial coefficients of each image (N, K).
+      The PSF of image i is mean + sum_k coef[i, k] modes[k]; the coefficients are the PSF's parameters. The images
+      are converted for the render's resolution by psf.fine_psf_images (psf_upsample and ps_upsample must be odd).
 
     Returns:
     - model: The full constructed AstroPhot model
@@ -146,50 +153,90 @@ def build_likelihood(
 
     # Construct PSF Model
     # ----------------------------------------------------------------
-    # Sampled as (n, fwhm, e1, e2) (psf.moffat_to_shape): the Moffat's Rd, q
-    # and PA are functions of those, so a round PSF is an ordinary point (no
-    # edge at q = 1, no wrap of PA) and the size is the pipeline's FWHM.
-    fwhm0, e1_0, e2_0 = moffat_to_shape(np.asarray(psf_n), np.asarray(psf_Rd), np.asarray(psf_q), np.asarray(psf_PA))
-    psf_shape_params = [
-        ap.Param("fwhm", fwhm0, shape=(), dynamic=True, valid=(0, None),
-                 description="FWHM of the circular Moffat of the same area, data pixels"),
-        ap.Param("e1", e1_0, shape=(), dynamic=True, description="PSF ellipticity component e cos(2 PA), e = (1 - q) / (1 + q)"),
-        ap.Param("e2", e2_0, shape=(), dynamic=True, description="PSF ellipticity component e sin(2 PA)"),
-    ]  # fmt: skip
-    as_moffat = lambda p, k: shape_to_moffat(p.n.value, p.fwhm.value, p.e1.value, p.e2.value, xp=jnp)[k]  # noqa: E731
+    if psf_basis is None:
+        psf_kind = "moffat"
+        # Sampled as (n, fwhm, e1, e2) (psf.moffat_to_shape): the Moffat's Rd, q
+        # and PA are functions of those, so a round PSF is an ordinary point (no
+        # edge at q = 1, no wrap of PA) and the size is the pipeline's FWHM.
+        fwhm0, e1_0, e2_0 = moffat_to_shape(np.asarray(psf_n), np.asarray(psf_Rd), np.asarray(psf_q), np.asarray(psf_PA))
+        psf_shape_params = [
+            ap.Param("fwhm", fwhm0, shape=(), dynamic=True, valid=(0, None),
+                     description="FWHM of the circular Moffat of the same area, data pixels"),
+            ap.Param("e1", e1_0, shape=(), dynamic=True, description="PSF ellipticity component e cos(2 PA), e = (1 - q) / (1 + q)"),
+            ap.Param("e2", e2_0, shape=(), dynamic=True, description="PSF ellipticity component e sin(2 PA)"),
+        ]  # fmt: skip
+        as_moffat = lambda p, k: shape_to_moffat(p.n.value, p.fwhm.value, p.e1.value, p.e2.value, xp=jnp)[k]  # noqa: E731
 
-    def moffat_psf(name, upsample, n):
-        """The Moffat PSF as an image `upsample` times finer than the data,
-        every fine pixel integrated with Simpson's rule."""
-        psf = ap.Model(
-            name=name,
-            model_type="moffat ellipse psf model",
-            n=n,
-            Rd=lambda p: as_moffat(p, 0),
-            q=lambda p: as_moffat(p, 1),
-            PA=lambda p: as_moffat(p, 2),
-            sampling_mode="simpsons",
-            integrate_mode="none",
-            target=ap.PSFImage(data=np.zeros((Hp * upsample, Wp * upsample)), upsample=upsample),
-        )
-        return psf
+        def moffat_psf(name, upsample, n):
+            """The Moffat PSF as an image `upsample` times finer than the data,
+            every fine pixel integrated with Simpson's rule."""
+            psf = ap.Model(
+                name=name,
+                model_type="moffat ellipse psf model",
+                n=n,
+                Rd=lambda p: as_moffat(p, 0),
+                q=lambda p: as_moffat(p, 1),
+                PA=lambda p: as_moffat(p, 2),
+                sampling_mode="simpsons",
+                integrate_mode="none",
+                target=ap.PSFImage(data=np.zeros((Hp * upsample, Wp * upsample)), upsample=upsample),
+            )
+            return psf
 
-    def link_shape(psf, n):
-        for pointer in (psf.Rd, psf.q, psf.PA):
-            pointer.n = n
-            for param in psf_shape_params:
-                setattr(pointer, param.name, param)
+        def link_shape(psf, n):
+            for pointer in (psf.Rd, psf.q, psf.PA):
+                pointer.n = n
+                for param in psf_shape_params:
+                    setattr(pointer, param.name, param)
 
-    psf_model = moffat_psf("psf_model", psf_upsample, psf_n)
-    link_shape(psf_model, psf_model.n)
-    # The point source(s) can be placed with a finer image of the same PSF
-    # (ps_upsample): the same four parameters, rendered again.
-    if ps_upsample is None or int(ps_upsample) == int(psf_upsample):
-        ps_psf_model = psf_model
+        psf_model = moffat_psf("psf_model", psf_upsample, psf_n)
+        link_shape(psf_model, psf_model.n)
+        # The point source(s) can be placed with a finer image of the same PSF
+        # (ps_upsample): the same four parameters, rendered again.
+        if ps_upsample is None or int(ps_upsample) == int(psf_upsample):
+            ps_psf_model = psf_model
+        else:
+            ps_psf_model = moffat_psf("ps_psf_model", int(ps_upsample), lambda p: p.psf_n.value)
+            ps_psf_model.n.psf_n = psf_model.n
+            link_shape(ps_psf_model, psf_model.n)
     else:
-        ps_psf_model = moffat_psf("ps_psf_model", int(ps_upsample), lambda p: p.psf_n.value)
-        ps_psf_model.n.psf_n = psf_model.n
-        link_shape(ps_psf_model, psf_model.n)
+        psf_kind = "basis"
+        # PSF = mean + sum_k coef_k modes_k per image: AstroPhot's basis PSF model with the mean's weight held at 1
+        # and the coefficients as the weights of the modes. The images are effective PSFs on the data pixels; the
+        # render works `upsample` times finer and sums, so it is given psf.fine_psf_images of them. The model's own
+        # normalisation changes nothing: the mean has unit sum and the modes zero sum.
+        basis_stack = np.concatenate([np.asarray(psf_basis["mean"], dtype=float)[None], np.asarray(psf_basis["modes"], dtype=float)])
+        psf_coef = np.asarray(psf_coef, dtype=float)
+        n_modes = len(basis_stack) - 1
+        if basis_stack.shape[1:] != (Hp, Wp):
+            raise ValueError(f"the PSF basis images are {basis_stack.shape[1:]}, the PSF footprint (Hp, Wp) is {(Hp, Wp)}")
+        if n_modes < 1 or psf_coef.shape != (len(data), n_modes):
+            raise ValueError(f"psf_coef must have shape (N, K) = {(len(data), n_modes)} with K >= 1 modes, got {psf_coef.shape}")
+        psf_coef_param = ap.Param(
+            "coef", psf_coef, shape=(n_modes,), dynamic=True,
+            description="PSF basis coefficients: the PSF is mean + sum_k coef_k mode_k, effective PSF on the data pixels",
+        )  # fmt: skip
+
+        def basis_psf(name, upsample):
+            """The basis PSF as an image `upsample` times finer than the
+            data: the fine images sampled as they are (no integration)."""
+            psf = ap.Model(
+                name=name,
+                model_type="basis psf model",
+                basis=fine_psf_images(basis_stack, upsample),
+                weights=lambda p: jnp.concatenate([jnp.ones(1, dtype=p.coef.value.dtype), p.coef.value]),
+                sampling_mode="midpoint",
+                integrate_mode="none",
+                target=ap.PSFImage(data=np.zeros((Hp * upsample, Wp * upsample)), upsample=upsample),
+            )
+            psf.weights.coef = psf_coef_param
+            return psf
+
+        psf_model = basis_psf("psf_model", int(psf_upsample))
+        if ps_upsample is None or int(ps_upsample) == int(psf_upsample):
+            ps_psf_model = psf_model
+        else:
+            ps_psf_model = basis_psf("ps_psf_model", int(ps_upsample))
 
     # Construct Models
     # ----------------------------------------------------------------
@@ -301,10 +348,14 @@ def build_likelihood(
     model.meta.shapes = {"N": N, "P": P}
     model.meta.band = band
     model.meta.is_template = is_template
-    model.meta.psf_n0 = psf_n
-    model.meta.psf_fwhm0 = fwhm0
-    model.meta.psf_e10 = e1_0
-    model.meta.psf_e20 = e2_0
+    model.meta.psf_kind = psf_kind  # "moffat" or "basis": which parameters the PSF has (psf.psf_params)
+    if psf_kind == "moffat":
+        model.meta.psf_n0 = psf_n
+        model.meta.psf_fwhm0 = fwhm0
+        model.meta.psf_e10 = e1_0
+        model.meta.psf_e20 = e2_0
+    else:
+        model.meta.psf_coef0 = psf_coef
     model.meta.crpix0 = crpix
     model.meta.crtan0 = crtan
     model.meta.crval0 = crval

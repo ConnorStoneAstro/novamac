@@ -90,7 +90,7 @@ from .init_scene import (
 from .jacobian import SceneJacobian
 from .pace import LevelPacer, _robust_sigma
 from .products import RunFiles, likelihood_flux_moments
-from .psf import fit_moffat_psfs
+from .psf import basis_psf_images, fit_moffat_psfs, load_psf_basis, project_psf
 from .sampler import (
     calibrate_prior_offset,
     calibrate_tweedie_variance,
@@ -336,6 +336,10 @@ class Novamac:
         "psf_n": 0.2,
         "psf_fwhm": 0.02,  # relative
         "psf_e": 0.01,  # each ellipticity component, e = (1 - q) / (1 + q)
+        # the basis PSF (the input psf_basis) is sampled as its coefficients per image: the width of each
+        # coefficient about the projection of the supplied PSF image, one value or one per mode (K,). No
+        # default: it is how far the supplied PSF models are from the true PSF, in the basis at hand.
+        "psf_basis": None,
         "scene_scale": 2.0,  # natural log; None for an improper flat prior
     }
 
@@ -356,6 +360,7 @@ class Novamac:
         psf_q=None,
         psf_PA=None,
         psf_images=None,
+        psf_basis=None,
         weight=None,
         variance=None,
         mask=None,
@@ -394,9 +399,19 @@ class Novamac:
                                     (arcsec or degrees per pixel)
           psf_n, psf_Rd, psf_q, psf_PA (N,)  Moffat PSF per image (Rd in data pixels, PA in rad), or
           psf_images (N, h, w)      PSF images instead, fitted with the Moffat model (novamac.psf)
+          psf_basis                 with psf_images: the basis PSF in place of the Moffat (novamac.psf).
+                                    A dict {"mean": (n, n), "modes": (K, n, n)} or the path of an npz
+                                    file with those arrays (psf.load_psf_basis; slice the modes or use
+                                    its n_modes for the leading ones). psf_images are then effective
+                                    PSFs at the data's pixel scale (the pipeline's PSF model at the
+                                    transient, centred on the middle pixel), whatever psf_upsample;
+                                    each is projected onto the basis, and the coefficients are
+                                    sampled under a Gaussian prior centred on that projection with
+                                    the widths prior_widths["psf_basis"] (required)
           psf_shape, psf_upsample   footprint of the rendered PSF in data pixels (default: the PSF
-                                    images' size, else 15 x 15) and the oversampling of the PSF
-                                    (images and model alike)
+                                    images' size, else 15 x 15; the basis images' size with
+                                    psf_basis) and the oversampling of the PSF (images and model
+                                    alike; of the render alone, and odd, with psf_basis)
           ps_upsample               oversampling of the PSF image the point source is placed with
                                     (default: psf_upsample). Placing it interpolates the image, which
                                     biases the flux low by 0.1 to 0.6% at 3x and 0.01 to 0.02% at 15x
@@ -468,7 +483,27 @@ class Novamac:
         self.psf_upsample = int(psf_upsample)
         self.ps_upsample = None if ps_upsample is None else int(ps_upsample)
         given = [a is not None for a in (psf_n, psf_Rd, psf_q, psf_PA)]
-        if psf_images is not None:
+        self.psf_basis, self.psf_coef = None, None
+        if psf_basis is not None:
+            # The basis PSF: the supplied images projected onto the basis give the coefficients the PSF starts
+            # from and its prior is centred on. The Moffat fitted to each projected image serves the setup alone
+            # (initial fluxes, the scene's masses); the likelihood renders the basis PSF.
+            if psf_images is None or any(given):
+                raise ValueError("psf_basis takes psf_images (the supplied PSF of each epoch at the data's pixel scale), not Moffat parameters")
+            if len(psf_images) != self.data.shape[0]:
+                raise ValueError("psf_images must have one image per epoch")
+            if self.psf_upsample % 2 != 1 or (self.ps_upsample or 1) % 2 != 1:
+                raise ValueError("psf_upsample and ps_upsample must be odd with psf_basis")
+            if self.prior_widths.get("psf_basis") is None:
+                raise ValueError('psf_basis needs prior_widths["psf_basis"]: the prior width of the coefficients, one value or one per mode')
+            self.psf_basis = load_psf_basis(psf_basis)
+            if psf_shape is not None and tuple(int(s) for s in psf_shape) != self.psf_basis["mean"].shape:
+                raise ValueError(f"psf_shape {tuple(psf_shape)} is not the basis images' {self.psf_basis['mean'].shape}")
+            psf_shape = self.psf_basis["mean"].shape
+            self.psf_coef = project_psf(psf_images, self.psf_basis)
+            fitted = fit_moffat_psfs(basis_psf_images(self.psf_basis, self.psf_coef))
+            psf_n, psf_Rd, psf_q, psf_PA = (fitted[k] for k in ("psf_n", "psf_Rd", "psf_q", "psf_PA"))
+        elif psf_images is not None:
             if any(given):
                 raise ValueError(
                     "give either psf_images or the Moffat parameters psf_n, psf_Rd, psf_q, psf_PA, not both"
@@ -617,7 +652,7 @@ class Novamac:
             "ps_center0": self.ps_center, "ps_flux0": None if self.ps_flux is None else np.clip(np.abs(self.ps_flux), 1e-30, None),
             "sky_I0": self.sky, "pix_scale": self.scene_pixel_scale, "pix_init": scene, "scene_scale0": self.scene_scale0,
             "zp": self.zeropoint, "target_names": self.target_names, "ps_upsample": self.ps_upsample,
-            "noise_floor": self.noise_floor, "noise_gain": self.noise_gain,
+            "noise_floor": self.noise_floor, "noise_gain": self.noise_gain, "psf_basis": self.psf_basis, "psf_coef": self.psf_coef,
         }  # fmt: skip
         return self
 
@@ -777,7 +812,8 @@ class Novamac:
         prior_pix = self.prior_pixel_scale * prior.pool_factor
         return [
             f"geometry: {N} cutouts of {H}x{W} data px at {self.data_pixel_scale:.4f} arcsec/px",
-            f"  PSF: {Hp}x{Wp} data px, rendered at {up}x ({Hp * up}x{Wp * up} px)",
+            f"  PSF: {Hp}x{Wp} data px, rendered at {up}x ({Hp * up}x{Wp * up} px)"
+            + ("" if self.psf_basis is None else f"; basis PSF with {len(self.psf_basis['modes'])} modes (the Moffat fits serve the setup only)"),
             f"  scene: {Hpix}x{Wpix} scene px at {pix_scale:.4f} arcsec/px = {ratio:.2f}x upsampling, "
             f"footprint {footprint:.1f} data px ({Hpix * pix_scale:.1f} arcsec)"
             f"; scale = {self.scene_scale0:.4g} (ZP {self.zeropoint:g}: {self.njy_per_count:.4g} nJy/count, "

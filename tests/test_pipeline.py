@@ -262,6 +262,31 @@ def test_posterior_run_plots_and_diagnostics(tmp_path, prior_dir, synthetic):
     assert RunFiles(tmp_path / "out", "syn_g").trace == nm.files.trace
 
 
+def test_posterior_run_with_the_basis_psf(tmp_path, prior_dir):
+    """The same run with the basis PSF in place of the Moffat: the PSF block
+    is the coefficients, frozen at the projection of the supplied PSF images
+    until its release, then sampled and saved, and the plots are written."""
+    from novamac.products import read_psf_history
+    from novamac.testing import make_psf_basis, make_synthetic_inputs
+
+    inputs, truth = make_synthetic_inputs(n_template=3, n_sn=2, psf_basis=make_psf_basis())
+    s = dict(FAST_SETTINGS, prior_widths={"wcs": None, "psf_basis": 0.01})
+    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_basis", **s, **inputs)
+    trace = nm.sample()
+    tether, total = _check_schedule(nm, trace, s)
+    _check_products(nm, trace, s, tether, total)
+    _check_blocks_and_masses(trace, s, tether)
+    with h5py.File(nm.files.chains, "r") as h5:
+        coef = read_psf_history(h5, s["num_chains"])["coef"]
+    assert coef.shape[1:] == (s["num_chains"],) + truth["psf_coef"].shape and np.all(np.isfinite(coef))
+    assert np.allclose(coef[0], nm.psf_coef, atol=1e-6)  # the first saved state is above the release level
+    assert np.abs(coef[-1] - coef[0]).max() > 1e-5  # released and moved
+    paths = nm.plot_all(raise_errors=True)
+    assert all(path.exists() and path.stat().st_size > 0 for path in paths)
+    for what in ("fit_psf", "sample_nuisance_trace"):
+        assert nm.files.figure(what).exists(), f"{what} written"
+
+
 def test_unknown_setting_is_refused(prior_dir, synthetic):
     inputs, _ = synthetic
     assert set(FAST_SETTINGS) - {"verbose"} <= set(Novamac.setting_names())

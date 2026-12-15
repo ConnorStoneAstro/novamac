@@ -314,7 +314,8 @@ def plot_parameter_traces(nm, trace=None):
                                          the input WCS, arcsec; grey band = one
                                          data pixel) and the point source centre
       {name}_sample_nuisance_trace.pdf   scene scale, sky level and the PSF's sampled
-                                         coordinates n, FWHM, e1, e2
+                                         coordinates: n, FWHM, e1, e2 of the Moffat, or
+                                         the first four coefficients of the basis PSF
     """
     trace = nm.load_trace() if trace is None else trace
     n_chains = int(trace["num_chains"])
@@ -351,10 +352,17 @@ def plot_parameter_traces(nm, trace=None):
     fig, axes = plt.subplots(6, 1, figsize=(10, 16), sharex=True)
     _trace_panel(axes[0], saved_step, scale, n_chains, trace, "scene scale (model = scale x I)")
     _trace_panel(axes[1], saved_step, sky, n_chains, trace, "sky level [data units / arcsec^2]")
-    _trace_panel(axes[2], saved_step, psf["n"], n_chains, trace, "PSF n")
-    _trace_panel(axes[3], saved_step, psf["fwhm"], n_chains, trace, "PSF FWHM [data px]")
-    _trace_panel(axes[4], saved_step, psf["e1"], n_chains, trace, "PSF e1")
-    _trace_panel(axes[5], saved_step, psf["e2"], n_chains, trace, "PSF e2")
+    if "coef" in psf:  # the basis PSF: (saved, N, K) per chain
+        for k, ax in enumerate(axes[2:]):
+            if k < psf["coef"][0].shape[-1]:
+                _trace_panel(ax, saved_step, [v[:, :, k] for v in psf["coef"]], n_chains, trace, f"PSF coefficient {k}")
+            else:
+                ax.axis("off")
+    else:
+        _trace_panel(axes[2], saved_step, psf["n"], n_chains, trace, "PSF n")
+        _trace_panel(axes[3], saved_step, psf["fwhm"], n_chains, trace, "PSF FWHM [data px]")
+        _trace_panel(axes[4], saved_step, psf["e1"], n_chains, trace, "PSF e1")
+        _trace_panel(axes[5], saved_step, psf["e2"], n_chains, trace, "PSF e2")
     axes[0].set_title(f"{nm.name}: scene scale, per-image sky and PSF traces (one line per image)")
     axes[0].legend(fontsize=8)
     axes[-1].set_xlabel("step")
@@ -492,21 +500,28 @@ def image_grid(n_images):
 def render_psfs(model, nm):
     """Every epoch's PSF model image (N, h, w) in the PSF's own (upsampled)
     pixel space, each normalised to unit sum, from the fitted per-image
-    Moffat parameters; and the fraction of each one's flux in its outermost
-    pixel ring (N,)."""
+    PSF parameters (the Moffat's, or the basis PSF's coefficients: then the
+    images are the fine images the render sums into data pixels,
+    psf.fine_psf_images); and the fraction of each one's flux in its
+    outermost pixel ring (N,)."""
     psf = model.models.pixelated_batch_model.model.psf
     shape = tuple(int(v) for v in np.asarray(psf.target.data).shape[-2:])
     up = int(nm.psf_upsample)
-    n, Rd, q, PA = (np.asarray(getattr(psf, k).npvalue, dtype=float).reshape(-1) for k in ("n", "Rd", "q", "PA"))
     N = nm.n_images
-    n, Rd, q, PA = (np.broadcast_to(v, (N,)) for v in (n, Rd, q, PA))
-    images, edge = np.zeros((N,) + shape), np.zeros(N)
-    for i in range(N):
-        one = ap.Model(
+    if model.meta.psf_kind == "basis":
+        coef = np.broadcast_to(np.asarray(psf.weights.coef.npvalue, dtype=float), np.shape(model.meta.psf_coef0))
+        fine = np.swapaxes(np.asarray(psf.basis, dtype=float), 1, 2)  # AstroPhot keeps the basis transposed
+        render = lambda i: fine[0] + np.einsum("k,kyx->yx", coef[i], fine[1:])  # noqa: E731
+    else:
+        n, Rd, q, PA = (np.asarray(getattr(psf, k).npvalue, dtype=float).reshape(-1) for k in ("n", "Rd", "q", "PA"))
+        n, Rd, q, PA = (np.broadcast_to(v, (N,)) for v in (n, Rd, q, PA))
+        render = lambda i: np.asarray(ap.Model(  # noqa: E731
             name=f"psf_{i}", model_type="moffat ellipse psf model", n=float(n[i]), Rd=float(Rd[i]), q=float(q[i]), PA=float(PA[i]),
             sampling_mode="simpsons", integrate_mode="none", target=ap.PSFImage(data=np.zeros(shape), upsample=up),
-        )  # fmt: skip
-        img = np.asarray(one().data, dtype=float)
+        )().data, dtype=float)  # fmt: skip
+    images, edge = np.zeros((N,) + shape), np.zeros(N)
+    for i in range(N):
+        img = render(i)
         total = img.sum()
         images[i] = img / total if total > 0 else img
         ring = np.ones(shape, bool)
