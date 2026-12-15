@@ -31,7 +31,7 @@ offsets of that image's pixels, of the smoothed kernel squared
 (sampled_kernels_sq). G depends on the PSFs, the weights (masks, coverage)
 and the WCS only, so it is built once (one resampler adjoint and one FFT per
 image); both diagonals are then functions of the squared intensities alone and
-cost one FFT per image to refresh. Validation (2026-11): on the synthetic
+cost one FFT per image to refresh. Accuracy: on the synthetic
 test cutouts (1x upsampling, Rd 1.2 px, pure shifts) the curvature matches
 exact single-pixel Gauss-Newton probes to 0.5% away from the scene's edge
 (where the renderer's treatment of PSF spill off the scene is not modelled),
@@ -151,7 +151,8 @@ class SceneJacobian:
 
             return jnp.sum(jax.vmap(one)(jnp.arange(n_images), weights), axis=0)
 
-        self.G = np.asarray(jax.jit(geometry)(self.weights), dtype=np.float64)  # (Hs, Ws)
+        self._geometry = jax.jit(geometry)
+        self.G = np.asarray(self._geometry(self.weights), dtype=np.float64)  # (Hs, Ws)
 
         def jj(I_sq):
             spread = jax.vmap(lambda k: fftconvolve(I_sq, k, mode="same"))(self.kernels_sq)  # (N, Hs, Ws): K^2 * I^2
@@ -163,6 +164,15 @@ class SceneJacobian:
         """diag(J^T W J) in log I per scene pixel (Hs, Ws), from the squared
         intensities `I_sq` (Hs, Ws) and the scene scale."""
         return float(scale) ** 2 * np.asarray(I_sq, dtype=np.float64) * self.G
+
+    def softened(self, extra_var):
+        """The fraction of the scene curvature that is left, per scene pixel
+        (Hs, Ws), when `extra_var` (per data pixel, in jj_diag's order or
+        (N, H, W)) is added to the data variance: G of the weights
+        w / (1 + extra_var w) over G; 1 where G is zero."""
+        w = self.weights / (1.0 + jnp.asarray(extra_var, DTYPE).reshape(self.weights.shape) * self.weights)
+        g = np.asarray(self._geometry(w), dtype=np.float64)
+        return np.where(self.G > 0, g / np.where(self.G > 0, self.G, 1.0), 1.0)
 
     def jj_diag(self, I_sq, scale):
         """diag(J J^T) per data pixel, flattened in the data order (N, H, W),

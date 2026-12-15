@@ -1,55 +1,50 @@
 """
-Predictor-corrector annealed sampling of the novamac posterior with a
-diffusion (VE-SDE) host prior.
+The parts of the novamac sampler that do not involve the tether: model
+wrappers, the prior's reverse-diffusion step, the hold kernel, the score
+diagnostics, the step-size adaptation and the exact linear refresh.
 
-The idea
---------
+The sampler
+-----------
 The host-galaxy prior is a score/energy model trained at noise levels
-sigma(t), t in [0, 1]. The annealed target at time t is
+sigma(t), t in [0, 1] (a VE schedule); p_t is the prior at noise level
+sigma(t). The sampler is an annealed tether: two copies of the scene, x for
+the likelihood and z for the prior, tied by a Gaussian, are taken down a
+ladder of noise levels (the tether phase), and the chains then sample the
+posterior itself,
 
-    log pi_t(theta) = log L_t(theta) + log p_t(theta),
+    log pi(x) = log L(x) + log p_0(x),
 
-with the prior at noise level sigma(t) and the likelihood broadened
-consistently: a Gaussian perturbation of the scene's log-pixels x by sigma_t
-is a log-normal perturbation of the fluxes, so data pixel i gets the extra
-variance (exp(sigma_t^2) - 1) * jj_i with jj = diag(J_x J_x^T), J_x =
-d(images)/dx, estimated once with Hutchinson probes at the initial scene (the
-sensible linearisation point; the annealed state at large t is mostly noise).
-For sigma_t << 1 that is the familiar sigma_t^2 * jj; for sigma_t >~ 1 it
-saturates and the likelihood goes flat. The log-normal mean shift
-exp(sigma_t^2 / 2) is ignored; it vanishes as t -> 0.
+with plain HMC at t = 0 (the hold). Only the hold's states are draws of the
+posterior. The tether kernels are in tether.py and the loop that runs both
+phases is Novamac.sample (inference.py).
 
-Each step from t_prev to t is a predictor-corrector pair:
-  * predictor: one Heun step of the reverse VE diffusion of the scene from
-    sigma(t_prev) to sigma(t) driven by the PRIOR score alone, with a tunable
-    noise fraction (0 = probability-flow ODE, 1 = reverse SDE). Only the
-    diffused coordinates (the scene) move. The likelihood enters through the
-    corrector only (see make_chunk_runner for why).
-  * corrector: one exact Metropolis-corrected HMC transition for pi_t.
-A predictor-only runner (make_predictor_runner) does the first half alone, for
-anneal segments run as plain prior diffusion between two noise levels.
-Only the final state is meant to be a sample of the t = 0 posterior.
-
-Mechanics
----------
-* Chain-vmapped, jitted chunks of `chunk_steps` steps (`make_chunk_runner`).
-* An exact Gibbs-type refresh of the linear parameters, sky levels and point
-  source fluxes (`make_linear_gibbs_fn`), run once per chunk.
-* The annealed target itself (`Target` / `make_target`): with Tweedie on, the
-  likelihood is evaluated on the denoised scene x + sigma_t^2 * score.
-  Step size and the schedule are plain arguments; the host loop adapts the
-  step size between chunks without recompiling.
-* Diagonal mass matrix, fixed in shape: inv_mass(t) = inv_mass0 +
-  mass_sigma_frac * sigma(t)^2 on the scene, where inv_mass0 is a
-  Gauss-Newton estimate of the t = 0 posterior variance made once at setup
-  (`make_gauss_newton_fn`). Nothing about the mass is learned from the chain,
-  so it cannot drift; a bad mass only shows up as a small step size.
-* Every coordinate has a release time t_release and is frozen (zero
-  velocity, zero kinetic energy, masked out of the kicks) while t > t_release;
-  +inf = always free, -inf = always frozen.
-* `make_score_fn` returns the norms of the likelihood and prior scores (full
+What is here
+------------
+* Model wrappers: the likelihood, the prior and the model images as jitted
+  functions of the flat parameter vector, the likelihood with the scene or
+  the non-scene coordinates as the only differentiated argument, and the
+  index helpers that locate parameter blocks in the vector.
+* `make_reverse_diffusion_step`: one Heun step of the prior's reverse SDE,
+  which the tether uses to take z from one level to the next.
+* `Target` / `make_target` and `make_hold_runner`: the posterior density with
+  its force, and the hold kernel, a jitted, chain-vmapped chunk of steps,
+  each one HMC transition of the scene followed by one of the non-scene
+  coordinates.
+* `make_score_fn`: the norms of the likelihood and prior scores (full
   vector, scene block, metric-weighted scene block) and their cosine on the
-  scene block, to see whether one term is annealing out before the other.
+  scene block.
+* `adapt_step_size` / `settled_step_size`: the step size is a plain argument
+  of the kernels, adapted between chunks on the host without recompiling.
+* `make_linear_gibbs_fn`: the exact linear refresh of the sky levels and
+  point source fluxes, run once per chunk.
+* `make_gauss_newton_fn` (the likelihood curvature behind the mass matrix)
+  and `hutchinson_jj_diag` (the autodiff check of the analytic Jacobian
+  diagonal).
+
+The mass matrix is diagonal and fixed: a Gauss-Newton estimate of the
+posterior variance made once at setup (sampler.setup_inverse_mass). Nothing
+about it is learned from the chain, so it cannot drift; a bad mass only
+shows up as a small step size.
 
 Everything here works in caskade's unconstrained (ValidContext) space; the
 scene block there is exactly log(I), the prior's own coordinate.
@@ -59,6 +54,8 @@ import caskade as ck
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+from .ddsum import as_pair, dd_add, dd_diff, dd_sum, value_and_grad_dd
 
 # Names of the per-chunk score diagnostics returned by make_score_fn
 SCORE_FIELDS = (
@@ -77,7 +74,11 @@ SCORE_FIELDS = (
 def make_log_parts(model, group1):
     """
     Jitted log_lik(x, extra_var), log_prior(x, t) and images(x) with x the
-    group-0 parameter vector in caskade's unconstrained space.
+    group-0 parameter vector in caskade's unconstrained space. extra_var is
+    added to the variance of every data pixel (a scalar or one value per
+    flattened data pixel; zero for the plain likelihood). With the keyword
+    pair=True the two log densities return their total as a double-float
+    pair (ddsum), which is what the kernels' Metropolis tests take.
 
     The ValidContext is entered *inside* each function on purpose: caskade's
     valid_context is a plain Python flag read when the forward methods are
@@ -89,8 +90,8 @@ def make_log_parts(model, group1):
         with ck.ValidContext(model):
             return method(params=(x, group1), **kwargs)
 
-    log_lik = jax.jit(lambda x, extra_var: call(model.log_likelihood, x, extra_var=extra_var))
-    log_prior = jax.jit(lambda x, t: call(model.log_prior, x, t=t))
+    log_lik = jax.jit(lambda x, extra_var, pair=False: call(model.log_likelihood, x, extra_var=extra_var, pair=pair), static_argnames="pair")
+    log_prior = jax.jit(lambda x, t, pair=False: call(model.log_prior, x, t=t, pair=pair), static_argnames="pair")
     images = jax.jit(lambda x: call(model.model_image_flat, x))
     return log_lik, log_prior, images
 
@@ -98,7 +99,9 @@ def make_log_parts(model, group1):
 def make_nuisance_log_prior(model, group1):
     """Jitted log_prior_nuisance(x): every prior term except the host prior
     on the scene (Gaussian, no network), or None if the model has no such
-    method. Used by the non-scene HMC sub-step, which holds the scene fixed."""
+    method. It is the prior of the HMC transition of the non-scene
+    coordinates, which holds the scene fixed and so needs no evaluation of
+    the host prior."""
     if not hasattr(model, "log_prior_nuisance"):
         return None
 
@@ -107,7 +110,6 @@ def make_nuisance_log_prior(model, group1):
             return model.log_prior_nuisance(params=(x, group1))
 
     return jax.jit(call)
-
 
 
 def make_nuisance_log_lik(model, group1, scene_param):
@@ -121,20 +123,21 @@ def make_nuisance_log_lik(model, group1, scene_param):
     (x_nuis, group1, scene) and the scene is an ordinary non-differentiated
     argument at the JAX level: JAX then never emits the renderer's adjoint
     with respect to the scene pixels, which a full-vector gradient masked
-    afterwards would compute and throw away (the non-scene sub-step runs
-    nuisance_integration_steps of those per step). Not jitted: it is traced
-    inside the chunk runner. Only valid while the scene is in group 0 and is
-    the model's only group-2 candidate (checked)."""
+    afterwards would compute and throw away at every leapfrog step of the
+    non-scene transition. Not jitted: it is traced inside the kernel that
+    uses it. Only valid while the scene is in group 0 and is the model's
+    only group-2 candidate (checked). pair=True returns the total as a
+    double-float pair (ddsum)."""
     if scene_param.group != 0:
         raise ValueError(f"the scene parameter {scene_param.name} is in group {scene_param.group}, expected 0")
 
-    def log_lik_nuisance(x_nuis, scene, extra_var):
+    def log_lik_nuisance(x_nuis, scene, extra_var, pair=False):
         scene_param.group = 2
         try:
             if model.dynamic_param_groups != (0, 1, 2):
                 raise ValueError(f"unexpected parameter groups {model.dynamic_param_groups} with the scene in group 2")
             with ck.ValidContext(model):
-                return model.log_likelihood(params=(x_nuis, group1, scene), extra_var=extra_var)
+                return model.log_likelihood(params=(x_nuis, group1, scene), extra_var=extra_var, pair=pair)
         finally:
             scene_param.group = 0
 
@@ -146,30 +149,32 @@ def make_scene_log_lik(model, group1, scene_param):
     Jitted log_lik_scene(x_scene, x_nuis, extra_var): the likelihood with the
     scene coordinates as the differentiated argument and every other group-0
     parameter (x_nuis, their entries in group-0 order with the scene removed,
-    i.e. x[nuisance_idx]) as a non-differentiated one. The scene HMC step only
-    ever uses the scene part of the gradient (the non-scene coordinates move in
-    their own sub-step), so differentiating with respect to the scene alone
-    spares the renderer the PSF and alignment adjoints. Same mechanism as
-    make_nuisance_log_lik: at trace time the other parameters are moved to
-    caskade group 2 and the model called with params=(x_scene, group1, x_nuis).
+    i.e. x[nuisance_idx]) as a non-differentiated one. The HMC transition of
+    the scene only ever uses the scene part of the gradient (the non-scene
+    coordinates move in a transition of their own), so differentiating with
+    respect to the scene alone spares the renderer the PSF and alignment
+    adjoints. Same mechanism as make_nuisance_log_lik: at trace time the
+    other parameters are moved to caskade group 2 and the model called with
+    params=(x_scene, group1, x_nuis). pair=True returns the total as a
+    double-float pair (ddsum).
     """
     if scene_param.group != 0:
         raise ValueError("the scene parameter must be in group 0")
     others = [p for p in model.dynamic_params if p.group == 0 and p is not scene_param]
 
-    def log_lik_scene(x_scene, x_nuis, extra_var):
+    def log_lik_scene(x_scene, x_nuis, extra_var, pair=False):
         for p in others:
             p.group = 2
         try:
             if model.dynamic_param_groups != (0, 1, 2):
                 raise ValueError(f"unexpected parameter groups {model.dynamic_param_groups}")
             with ck.ValidContext(model):
-                return model.log_likelihood(params=(x_scene, group1, x_nuis), extra_var=extra_var)
+                return model.log_likelihood(params=(x_scene, group1, x_nuis), extra_var=extra_var, pair=pair)
         finally:
             for p in others:
                 p.group = 0
 
-    return jax.jit(log_lik_scene)
+    return jax.jit(log_lik_scene, static_argnames="pair")
 
 
 def flat_index(model, group=0):
@@ -205,219 +210,83 @@ def make_sigma_fn(sde):
     return lambda t: sigma_min * (sigma_max / sigma_min) ** t
 
 
-# exp(sigma^2) - 1 is capped at exp(MAX_LOG_BROADENING) so float32 never
-# overflows to inf (inf * 0 = nan on data pixels with jj = 0).
-MAX_LOG_BROADENING = 60.0
-
-
-def make_broadening_fn(sde, data_std=None, table=None):
-    """
-    broaden(t) = exp(v(t)) - 1: the factor multiplying jj in the likelihood's
-    extra variance (see the module docstring), the second moment of a
-    log-normal pixel factor with log variance v(t).
-
-    v(t) = sigma(t)^2 when the likelihood is evaluated on the noisy x_t
-    itself. With `data_std` given, the likelihood is evaluated on the
-    Tweedie-denoised scene (see make_target) and what is left is the
-    denoiser's residual uncertainty, approximated as in PiGDM by
-    v(t) = sigma^2 s^2 / (sigma^2 + s^2) with s the prior's data scale;
-    v -> sigma^2 at small sigma and saturates at s^2. With `table`
-    (sigmas, v) the tabulated v is used instead (make_log_variance_fn).
-    """
-    log_variance = make_log_variance_fn(sde, data_std, table)
-    # zero at t = 0: the hold samples the plain likelihood (the Tweedie shift
-    # and the mean correction switch off there too), not one broadened by
-    # the residual sigma_min noise
-    return lambda t: jnp.where(t > 0, jnp.expm1(jnp.minimum(log_variance(t), MAX_LOG_BROADENING)), 0.0)
-
-
-def make_log_variance_fn(sde, data_std=None, table=None):
-    """v(t): the residual log-variance of the scene the likelihood sees
-    (see make_broadening_fn): sigma(t)^2, or the Tweedie residual
-    sigma^2 s^2 / (sigma^2 + s^2) with `data_std` given, or a measured one
-    with `table` = (sigmas, v) (sampler.calibrate_tweedie_variance),
-    interpolated in log sigma - log v and held constant beyond its ends."""
-    sigma_fn = make_sigma_fn(sde)
-    if table is not None:
-        log_sig, log_v = (jnp.asarray(np.log(np.asarray(a, dtype=np.float64)), dtype=jnp.float32) for a in table)
-        return lambda t: jnp.exp(jnp.interp(jnp.log(sigma_fn(t)), log_sig, log_v))
-
-    def log_variance(t):
-        s2 = sigma_fn(t) ** 2
-        if data_std is None:
-            return s2
-        return s2 * data_std**2 / (s2 + data_std**2)
-
-    return log_variance
-
-
-def make_jacobian_factor_fn(sde, table):
-    """The scalar denoiser Jacobian that goes with a tabulated residual
-    variance: v(t) / sigma_t^2, at most 1. The denoiser's Jacobian is the
-    covariance of the clean scene given the noisy one over sigma^2, so this is
-    what s_a^2 / (sigma_t^2 + s_a^2) is for a Gaussian prior, with the
-    variance measured instead of assumed."""
-    sigma_fn, log_variance = make_sigma_fn(sde), make_log_variance_fn(sde, None, table)
-    return lambda t: jnp.minimum(1.0, log_variance(t) / sigma_fn(t) ** 2)
-
-
-# The annealing target
+# The posterior density
 #####################################################################
-JACOBIANS = ("identity", "scalar", "exact")
-
-
 class Target:
     """
-    The annealed log density pi_t(x) = log p_t(x) + log L(y | x_hat(x)) and
-    its force, built by make_target. With `tweedie` on, the likelihood is
-    evaluated on the Tweedie estimate of the clean scene,
+    The posterior density at diffusion time t and its force, built by
+    make_target:
 
-        x_hat = x + sigma_t^2 * grad log p_t(x)   (scene coordinates, t > 0),
+        log pi_t(x) = log L(x) + log p_t(x),
 
-    rather than on the noisy x_t itself (PiGDM-style). Evaluating the
-    likelihood on x_t forces the sigma_t noise out of the scene wherever the
-    data constrain it and leaves it in the PSF margin, which is not a noised
-    version of the t = 0 posterior; through the denoiser the likelihood is
-    insensitive to the noise directions, so the noise stays everywhere. At
-    t = 0 (the hold) the plain likelihood is used, so the reported states are
-    draws from the true posterior.
+    the plain likelihood (no extra variance) times the prior at noise level
+    sigma(t). The hold samples it at t = 0, where the prior is the one at
+    sigma_min.
 
-    The force is score + J^T grad_x_hat log L with J the denoiser's
-    Jacobian d x_hat / d x, chosen by `jacobian`:
-      "identity"  J = I. Costs nothing: the score is the prior's gradient
-                  the corrector needs anyway.
-      "scalar"    J = s_a^2 / (sigma_t^2 + s_a^2) on the scene, the Jacobian
-                  of the denoiser of a Gaussian prior of scale s_a
-                  (`jacobian_sigma`; PiGDM's assumption, the one the
-                  broadening makes too), or `jacobian_fn`(t) when given
-                  (make_jacobian_factor_fn: the factor that goes with a
-                  measured residual variance). Also free. Suppresses the
-                  likelihood force at large sigma_t, where the identity
-                  overstates it by sigma_t^2 / s_a^2.
-      "exact"     adds the missing term sigma^2 * H v, one Hessian-vector
-                  product of the prior per evaluation (a few times the cost).
-    None of this costs correctness: the Metropolis test uses the exact log
-    density, and a leapfrog with any position-dependent force is reversible
-    and volume preserving, so HMC remains exact for pi_t; only the
-    acceptance suffers where the force is far from the true gradient.
+    The two terms are kept apart because the kernel and the diagnostics need
+    them apart: the trace logs log L and log p separately, the score
+    diagnostics compare the two gradients, and the prior's value and score at
+    a state can be handed back in (value_and_grad_cached) so a state whose
+    scene has not changed costs one likelihood render and no prior
+    evaluation.
 
-    Mean correction (`log_var_fn` given): the scene the likelihood renders is
-    shifted by -v(t)/2 in log I, v the residual log-variance of the scene it
-    sees (the broadening's log variance: sigma_t^2, or the Tweedie residual).
-    The data constrain the local average of exp(x) over the scene pixels and
-    the PSF under each data pixel, and for a field with log-mean mu and
-    residual pixel scatter v that average is exp(mu + v/2); without the
-    shift, matching the data pushes mu down by v/2 wherever the data have a
-    say and leaves the PSF margin alone, which is the dark box the size of
-    the cutout seen in annealed scenes. With it the rendered flux is the mean
-    over the residual scatter and the log-level is unbiased. Zero at t = 0.
+    The values are double-float pairs (ddsum: (hi, lo) with hi the float32
+    value and lo what it could not hold), so that the kernels can take the
+    difference of two of them without rounding. log_lik and log_prior may
+    return a pair or a plain number (lo is then zero).
+
+    With `lik_scene` (make_scene_log_lik) and the complementary index arrays
+    `scene_idx` / `nuisance_idx`, the likelihood's gradient is taken with
+    respect to the scene coordinates only and is zero elsewhere. That is the
+    force of the HMC transition of the scene: the non-scene coordinates move
+    in a transition of their own, so their part of the gradient would be
+    computed for nothing.
     """
 
-    def __init__(self, log_lik, log_prior, sigma_fn, scene_mask, tweedie=True, jacobian="identity", log_var_fn=None, jacobian_sigma=None,
-                 lik_scene=None, scene_idx=None, nuisance_idx=None, jacobian_fn=None):
-        self.log_lik, self.log_prior, self.sigma_fn = log_lik, log_prior, sigma_fn
-        # with lik_scene (make_scene_log_lik) the likelihood force is taken with
-        # respect to the scene coordinates only (zero elsewhere): for the scene
-        # HMC step when the other coordinates have their own sub-step
+    def __init__(self, log_lik, log_prior, lik_scene=None, scene_idx=None, nuisance_idx=None):
+        self.log_lik, self.log_prior = log_lik, log_prior
         self.lik_scene = lik_scene
         self.scene_idx = None if scene_idx is None else jnp.asarray(scene_idx)
         self.nuisance_idx = None if nuisance_idx is None else jnp.asarray(nuisance_idx)
-        self.scene_mask = jnp.asarray(scene_mask)
-        self.tweedie = bool(tweedie)
-        if isinstance(jacobian, (bool, np.bool_)):  # the old exact_jacobian flag
-            jacobian = "exact" if jacobian else "identity"
-        if jacobian not in JACOBIANS:
-            raise ValueError(f"jacobian must be one of {JACOBIANS}, got {jacobian!r}")
-        if jacobian == "scalar" and jacobian_fn is None and not (jacobian_sigma is not None and float(jacobian_sigma) > 0):
-            raise ValueError("the scalar Jacobian needs jacobian_sigma > 0 or a jacobian_fn")
-        self.jacobian, self.jacobian_sigma = jacobian, None if jacobian_sigma is None else float(jacobian_sigma)
-        self.jacobian_fn = jacobian_fn
-        self.log_var_fn = log_var_fn
-        self.prior_vg = jax.value_and_grad(log_prior)
-        self.lik_vg = jax.value_and_grad(log_lik)
-        self.prior_grad = jax.grad(log_prior)
+        self.prior_vg = value_and_grad_dd(log_prior)  # (x, t) -> (log p_t as a pair, score)
+        self.lik_vg = value_and_grad_dd(lambda x: log_lik(x, jnp.zeros(())))
 
-    def shift(self, t, score):
-        """(scene the likelihood sees) - x: the Tweedie step sigma_t^2 * score
-        and the log-normal mean correction -v(t)/2, on the scene for t > 0."""
-        out = jnp.zeros_like(score)
-        if self.tweedie:
-            out = out + self.sigma_fn(t) ** 2 * score
-        if self.log_var_fn is not None:
-            out = out - 0.5 * self.log_var_fn(t)
-        return jnp.where(t > 0, out * self.scene_mask, 0.0)
-
-    def denoise(self, x, t):
-        """The scene the likelihood sees at time t."""
-        if not self.tweedie and self.log_var_fn is None:
-            return x
-        score = self.prior_grad(x, t) if self.tweedie else jnp.zeros_like(x)
-        return x + self.shift(t, score)
-
-    def lik_force(self, x_hat, extra_var):
-        """(log L, its gradient at x_hat): with respect to every coordinate, or
-        to the scene coordinates only (zero elsewhere) when lik_scene is set."""
+    def lik_force(self, x):
+        """(log L as a pair, its gradient at x): with respect to every
+        coordinate, or to the scene coordinates only (zero elsewhere) when
+        lik_scene is set."""
         if self.lik_scene is None:
-            return self.lik_vg(x_hat, extra_var)
+            return self.lik_vg(x)
         sidx, nidx = self.scene_idx, self.nuisance_idx
-        ll, g_s = jax.value_and_grad(lambda s: self.lik_scene(s, x_hat[nidx], extra_var))(x_hat[sidx])
-        return ll, jnp.zeros_like(x_hat).at[sidx].set(g_s)
+        ll, g_s = value_and_grad_dd(lambda s: self.lik_scene(s, x[nidx], jnp.zeros(())))(x[sidx])
+        return ll, jnp.zeros_like(x).at[sidx].set(g_s)
 
-    def parts(self, x, t, extra_var):
-        """(log L, log p_t, grad log L wrt x (force part), score)."""
+    def parts(self, x, t):
+        """(log L, log p_t, grad log L, score), the score being grad log p_t
+        and the two values plain float32 numbers."""
         lp, score = self.prior_vg(x, t)
-        return self._parts_from_prior(x, t, extra_var, lp, score)
+        ll, g_ll = self.lik_force(x)
+        return ll[0], lp[0], g_ll, score
 
-    def parts_cached(self, x, t, extra_var, lp, score):
-        """parts() with the prior's value and score at (x, t) supplied: for a
-        state whose scene and t are unchanged since they were computed (the
-        non-scene coordinates may have moved: `lp` is then the prior with its
-        non-scene part updated, and `score` is used on the scene only). The
-        exact Jacobian needs the prior anyway and evaluates it."""
-        if self.tweedie and self.jacobian == "exact":
-            return self.parts(x, t, extra_var)
-        return self._parts_from_prior(x, t, extra_var, lp, score)
+    def value_and_grad(self, x, t):
+        """((log pi_t, (log L, log p_t, score)), force), the shape
+        jax.value_and_grad(has_aux=True) gives, the three values as pairs.
+        The prior's value and score ride along so the caller can reuse them
+        (value_and_grad_cached)."""
+        lp, score = self.prior_vg(x, t)
+        return self.value_and_grad_cached(x, lp, score)
 
-    def _parts_from_prior(self, x, t, extra_var, lp, score):
-        x_hat = x + self.shift(t, score)
-        ll, g_ll = self.lik_force(x_hat, extra_var)
-        if self.tweedie and self.jacobian == "exact":
-            # (d x_hat / d x)^T g = g + sigma^2 H (M g) on the scene, H the prior's Hessian
-            v = g_ll * self.scene_mask
-            hvp = jax.jvp(lambda y: self.prior_grad(y, t), (x,), (v,))[1]
-            g_ll = g_ll + jnp.where(t > 0, self.sigma_fn(t) ** 2 * hvp * self.scene_mask, 0.0)
-        elif self.tweedie and self.jacobian == "scalar":
-            g_ll = g_ll * jnp.where((t > 0) & (self.scene_mask > 0), self.jacobian_factor(t), 1.0)
-        return ll, lp, g_ll, score
-
-    def jacobian_factor(self, t):
-        """s_a^2 / (sigma_t^2 + s_a^2): the scalar Jacobian of the denoiser of a
-        Gaussian prior of scale s_a, or jacobian_fn(t) when that was given
-        (1 for the other choices)."""
-        if self.jacobian != "scalar":
-            return jnp.ones_like(jnp.asarray(t, dtype=jnp.float32))
-        if self.jacobian_fn is not None:
-            return self.jacobian_fn(t)
-        s2 = self.jacobian_sigma**2
-        return s2 / (self.sigma_fn(t) ** 2 + s2)
-
-    def value_and_grad(self, x, t, extra_var):
-        """((log pi_t, (log L, log p_t, prior score)), force), the shape
-        jax.value_and_grad(has_aux=True) gives; the score is kept so the
-        non-scene sub-step can form x_hat without another prior evaluation."""
-        ll, lp, g_ll, score = self.parts(x, t, extra_var)
-        return (ll + lp, (ll, lp, score)), g_ll + score
-
-    def value_and_grad_cached(self, x, t, extra_var, lp, score):
-        """value_and_grad with the prior's (value, score) supplied (parts_cached)."""
-        ll, lp, g_ll, score = self.parts_cached(x, t, extra_var, lp, score)
-        return (ll + lp, (ll, lp, score)), g_ll + score
+    def value_and_grad_cached(self, x, lp, score):
+        """value_and_grad with the prior's (value as a pair, score) at x
+        supplied, for a state at which they are already known: only the
+        likelihood is evaluated."""
+        ll, g_ll = self.lik_force(x)
+        return (dd_add(ll, lp), (ll, lp, score)), g_ll + score
 
 
-def make_target(log_lik, log_prior, sigma_fn, scene_mask, tweedie=True, jacobian="identity", log_var_fn=None, jacobian_sigma=None,
-                lik_scene=None, scene_idx=None, nuisance_idx=None, jacobian_fn=None):
-    return Target(log_lik, log_prior, sigma_fn, scene_mask, tweedie, jacobian, log_var_fn, jacobian_sigma, lik_scene, scene_idx, nuisance_idx,
-                  jacobian_fn)  # fmt: skip
+def make_target(log_lik, log_prior, lik_scene=None, scene_idx=None, nuisance_idx=None):
+    """The posterior density of log_lik(x, extra_var) and log_prior(x, t) (see Target)."""
+    return Target(log_lik, log_prior, lik_scene, scene_idx, nuisance_idx)
 
 
 # Jacobian diagonal
@@ -426,7 +295,9 @@ def hutchinson_jj_diag(images, x0, scene_idx, rng_key, num_probes=256, batch=32)
     """
     diag(J J^T) with J = d images / d x[scene_idx], evaluated at x0, from
     Rademacher probe JVPs: E[(J z)^2] = diag(J J^T) for z with iid +-1 entries.
-    Relative error per pixel ~ sqrt(2 / num_probes).
+    Relative error per pixel ~ sqrt(2 / num_probes). The sampler computes this
+    diagonal analytically (jacobian.SceneJacobian.jj_diag); this estimate is
+    the independent autodiff check of it.
     """
     assert num_probes % batch == 0, "num_probes must be a multiple of batch"
     scene_idx = jnp.asarray(scene_idx)
@@ -445,26 +316,6 @@ def hutchinson_jj_diag(images, x0, scene_idx, rng_key, num_probes=256, batch=32)
     for i in range(0, num_probes, batch):
         acc = acc + vprobe(keys[i : i + batch])
     return acc / num_probes
-
-
-# Curvature groups for a pixel grid
-#####################################################################
-def strided_pixel_groups(scene_idx, shape, stride):
-    """
-    Partition the flat indices of a (rows, cols) pixel grid (row-major, as
-    caskade flattens it) into stride^2 groups of pixels that are at least
-    `stride` pixels apart in both directions. Pixels that far apart share no
-    data pixels (up to PSF wings), so each group can be probed at once;
-    residual coupling biases the estimated curvature up, i.e. the implied
-    variance down, which for a mass matrix is the safe direction.
-    """
-    scene_idx = np.asarray(scene_idx)
-    rows, cols = np.divmod(np.arange(len(scene_idx)), shape[1])
-    return [
-        scene_idx[(rows % stride == a) & (cols % stride == b)]
-        for a in range(stride) for b in range(stride)
-        if np.any((rows % stride == a) & (cols % stride == b))
-    ]  # fmt: skip
 
 
 # Gauss-Newton curvature of the likelihood (for the setup mass matrix)
@@ -500,52 +351,6 @@ def make_gauss_newton_fn(images, groups):
     return gauss_newton
 
 
-# Curvature of the log density for a block (release criterion)
-#####################################################################
-def make_block_curvature_fn(target, broaden_fn, groups):
-    """
-    curvature(x, t, jj) -> negative diagonal Hessian of the log density at x
-    (one chain, x of shape (dim,)) for the coordinates in `groups`, returned
-    in the order of np.concatenate(groups). The groups are non-scene
-    coordinates, which enter the likelihood directly, so the Hessian is taken
-    at the denoised scene (target.denoise) with the scene held fixed.
-
-    Each group must be a set of coordinates that are mutually decoupled in the
-    Hessian (zero off-diagonal entries between them), because the whole group
-    is probed with ONE Hessian-vector product: with a probe that is 1 on every
-    coordinate of the group, (H z)_i = sum_j H_ij = H_ii for i in the group.
-    For the novamac model this holds for "the PSF parameter n of every
-    image", "Rd of every image", etc.: the likelihood is a sum over images and
-    each image's PSF only enters its own term. Probing coordinate by
-    coordinate instead (hundreds of HVPs batched together) needs hundreds of
-    model passes' worth of memory and was what ran the GPU out of memory.
-
-    The groups are evaluated one at a time, each HVP a separate jitted call,
-    so the peak memory is that of a single forward-over-reverse pass.
-    """
-    groups = [jnp.asarray(g) for g in groups]
-    log_lik, log_prior = target.log_lik, target.log_prior
-
-    def logp(x, t, extra_var):
-        return log_lik(x, extra_var) + log_prior(x, t)
-
-    @jax.jit
-    def hvp_diag(x, t, jj, probe):
-        extra_var = broaden_fn(t) * jj
-        x_hat = jax.lax.stop_gradient(target.denoise(x, t))
-        grad = lambda y: jax.grad(logp)(y, t, extra_var)
-        return -jax.jvp(grad, (x_hat,), (probe,))[1]
-
-    def curvature(x, t, jj):
-        out = []
-        for g in groups:
-            probe = jnp.zeros_like(x).at[g].set(1.0)
-            out.append(hvp_diag(x, t, jj, probe)[g])
-        return jnp.concatenate(out)
-
-    return curvature
-
-
 # Reflecting box on the scene coordinates
 #####################################################################
 def fold_into_box(x, bound, scene_mask):
@@ -567,430 +372,279 @@ def fold_into_box(x, bound, scene_mask):
     return jnp.where(in_box, folded, x), flip
 
 
-# Predictor step and predictor-only chunk
+# Reverse diffusion of the prior
 #####################################################################
-def make_predictor_step(prior_grad, sigma_fn, predictor_noise, bound):
-    """predictor_step(key, x, t_prev, t, scene_mask, g_cur=None) -> (x_new, rms
-    displacement over the scene): one Heun step of the prior's reverse VE diffusion of the
-    scene coordinates from sigma(t_prev) to sigma(t),
-        dx = -(1 + eta)/2 * d(sigma^2) * score + sqrt(eta * |d(sigma^2)|) * z,
-    eta = predictor_noise (1: reverse SDE, 0: probability-flow ODE), reflected
-    into |x| <= bound; a no-op when sigma(t) >= sigma(t_prev) and when the
-    step is non-finite. g_cur is the prior score at (x, t_prev) when the
-    caller has it (the first Heun stage), else it is evaluated."""
+def make_reverse_diffusion_step(prior_grad, sigma_fn, bound):
+    """
+    step(key, x, t_prev, t, scene_mask) -> x_new: one Heun step of the prior's
+    reverse VE SDE on the scene coordinates (scene_mask > 0), from noise level
+    sigma(t_prev) down to sigma(t),
 
-    def predictor_step(key, x, t_prev, t, scene_mask, g_cur=None):
-        n_scene = jnp.maximum(jnp.sum(scene_mask), 1.0)
-        s_cur, s_new = sigma_fn(t_prev), sigma_fn(t)
-        dvar = jnp.maximum(s_cur**2 - s_new**2, 0.0)  # decrease of the noise variance
-        drift_coef = 0.5 * (1.0 + predictor_noise) * dvar
-        noise = jnp.sqrt(predictor_noise * dvar) * jax.random.normal(key, x.shape, x.dtype) * scene_mask
-        if g_cur is None:  # the score at (x, t_prev); the corrector that produced x already has it
-            g_cur = prior_grad(x, t_prev)
-        x_euler, _ = fold_into_box(x + drift_coef * g_cur * scene_mask + noise, bound, scene_mask)
+        dx = -d(sigma^2) * score + sqrt(|d(sigma^2)|) * z,
+
+    with `prior_grad(x, t)` the prior's score: the reverse SDE takes a sample
+    of p_{t_prev} to a sample of p_t. The tether moves z from one level to
+    the next with it (tether.py). The likelihood plays no part: its score in
+    log I is proportional to exp(x), so an explicit step with it, which
+    nothing can reject, sends a pixel that is a few e-folds too bright
+    straight into float32 overflow.
+
+    The same noise draw is used in both Heun stages (the Euler state and the
+    corrected step). Both are reflected into |x| <= bound on the scene
+    (fold_into_box). The step is a no-op when sigma(t) >= sigma(t_prev), and
+    a step with a non-finite result is dropped (x is returned), so one bad
+    score evaluation does not poison the chain.
+    """
+
+    def step(key, x, t_prev, t, scene_mask):
+        dvar = jnp.maximum(sigma_fn(t_prev) ** 2 - sigma_fn(t) ** 2, 0.0)  # decrease of the noise variance
+        noise = jnp.sqrt(dvar) * jax.random.normal(key, x.shape, x.dtype) * scene_mask
+        g_cur = prior_grad(x, t_prev)
+        x_euler, _ = fold_into_box(x + dvar * g_cur * scene_mask + noise, bound, scene_mask)
         g_new = prior_grad(x_euler, t)
-        x_new, _ = fold_into_box(x + 0.5 * drift_coef * (g_cur + g_new) * scene_mask + noise, bound, scene_mask)
-        # a non-finite predictor step is dropped rather than propagated
-        ok = jnp.all(jnp.isfinite(x_new))
-        x_new = jnp.where(ok, x_new, x)
-        return x_new, jnp.sqrt(jnp.sum(((x_new - x) * scene_mask) ** 2) / n_scene)
+        x_new, _ = fold_into_box(x + 0.5 * dvar * (g_cur + g_new) * scene_mask + noise, bound, scene_mask)
+        return jnp.where(jnp.all(jnp.isfinite(x_new)), x_new, x)
 
-    return predictor_step
+    return step
 
 
-def make_predictor_runner(target, broaden_fn, sigma_fn, chunk_steps, predictor_noise=1.0, max_abs_scene=jnp.inf):
-    """
-    The predictor half of make_chunk_runner on its own: `chunk_steps` Heun
-    steps of the prior's reverse diffusion of the scene, no corrector, no
-    non-scene move. Same call signature and trace keys as the chunk runner
-    (the step sizes, inverse mass and t_release are accepted and ignored),
-    so the host loop can swap it in for a chunk. The likelihood plays no part
-    in the move and is not evaluated: the trace's logprior is log p_t at the
-    state each step ends on (its score is carried into the next step's first
-    Heun stage, so each step costs two prior evaluations), and logdensity,
-    loglik, accept_prob, log_alpha and the *_nuis keys are nan / False.
-    """
-    predictor_step = make_predictor_step(target.prior_grad, sigma_fn, predictor_noise, jnp.asarray(max_abs_scene))
-
-    def single_chain(key, x, step_size, step_size_nuis, inv_mass0, ts, ts_prev, jj, t_release, scene_mask):
-        def step(carry, inputs):
-            x, score = carry
-            key, t, t_prev = inputs
-            x, pred_rms = predictor_step(key, x, t_prev, t, scene_mask, g_cur=score)
-            lpr, score = target.prior_vg(x, t)  # log p_t at the new state; the score seeds the next step
-            nan = jnp.asarray(jnp.nan, x.dtype)
-            return (x, score), (nan, nan, lpr, nan, nan, False, pred_rms, nan, nan, False)
-
-        keys = jax.random.split(key, chunk_steps)
-        _, score0 = target.prior_vg(x, ts_prev[0])
-        (x, _), (lp, ll, lpr, acc, la, div, prms, acc_n, la_n, div_n) = jax.lax.scan(step, (x, score0), (keys, ts, ts_prev))
-        trace = {
-            "logdensity": lp, "loglik": ll, "logprior": lpr,
-            "accept_prob": acc, "log_alpha": la, "divergent": div, "predictor_rms": prms,
-            "accept_prob_nuis": acc_n, "log_alpha_nuis": la_n, "divergent_nuis": div_n,
-        }  # fmt: skip
-        return x, trace
-
-    return jax.jit(jax.vmap(single_chain, in_axes=(0, 0, 0, 0, None, None, None, None, None, None)))
-
-
-# Predictor-corrector chunk
+# The hold kernel
 #####################################################################
-def make_chunk_runner(
+def make_hold_runner(
     target,
-    broaden_fn,
-    sigma_fn,
     num_integration_steps,
     chunk_steps,
-    mass_sigma_frac=0.5,
-    predictor_noise=1.0,
+    scene_mask,
+    nuisance_log_lik,
+    nuisance_log_prior,
+    nuisance_steps,
+    scene_idx,
+    nuisance_idx,
     max_abs_scene=jnp.inf,
-    predictor=True,
-    nuisance_log_prior=None,
-    nuisance_steps=10,
-    nuisance_log_lik=None,
-    nuisance_idx=None,
-    scene_idx=None,
-    reuse_prior=False,
-    carry_score=True,
     wall_idx=None,
     wall_center=None,
     wall_half=None,
 ):
     """
     Build the jitted, chain-vmapped function that advances every chain by
-    `chunk_steps` predictor-corrector steps on `target` (a Target: the
-    annealed log density, its force and the Tweedie map).
+    `chunk_steps` steps of the hold, HMC at t = 0 on `target` (a Target with
+    lik_scene: the posterior log L(x) + log p_0(x)):
 
-        run(keys, x, step_size, step_size_nuis, inv_mass0, ts, ts_prev, jj, t_release, scene_mask)
-            -> (x, trace)
+        run(keys, x, step_size, step_size_nuis, inv_mass, active) -> (x, trace)
 
-    keys, x, step_size, step_size_nuis carry a leading chain axis; inv_mass0 (dim,) is the
-    t = 0 variance estimate shared by the chains, ts / ts_prev (chunk_steps,)
-    are the diffusion time of each step and of the step before it (equal
-    where the target does not move), jj is diag(J J^T) over the flattened
-    data, t_release (dim,) is the time each coordinate becomes free, and
-    scene_mask (dim,) is 1 on the diffused (scene) coordinates.
+    keys, x (chains, dim), step_size and step_size_nuis (chains,) carry the
+    chain axis. inv_mass (dim,), the diagonal inverse mass, and active (dim,;
+    1 = the coordinate moves, 0 = frozen) are shared by the chains. A frozen
+    coordinate gets no momentum, no velocity and no kicks, which is HMC
+    restricted to the active subspace. scene_mask (dim,) is 1 on the scene
+    coordinates; scene_idx / nuisance_idx are the complementary index arrays
+    of the scene and of everything else.
 
-    Per step, with sigma_cur = sigma(t_prev) and sigma_new = sigma(t):
-      predictor (scene only, skipped when sigma_new >= sigma_cur): a Heun
-        step of dx = -(1 + eta)/2 * d(sigma^2) * score + sqrt(eta * |d(sigma^2)|) * z
-        with eta = predictor_noise and the PRIOR score at the current noise
-        level, i.e. exactly the prior's reverse VE diffusion (eta = 1) or
-        probability-flow ODE (eta = 0). The likelihood enters only through
-        the corrector: its score in log I is proportional to exp(x), so an
-        unadjusted explicit step with it sends a pixel that is a few e-folds
-        too bright straight into float32 overflow, whereas the Metropolis
-        step just rejects such a move;
-      corrector: one HMC transition for pi_t with inverse mass
-        inv_mass0 + mass_sigma_frac * sigma_new^2 * scene_mask.
+    Each step is two HMC transitions, each a valid kernel for the posterior
+    with the other block held fixed:
 
-    trace is a dict of per-step arrays with shape (chains, chunk_steps):
-        logdensity, loglik, logprior, accept_prob, log_alpha (log Metropolis
-        ratio, -inf if non-finite), divergent, predictor_rms (rms predictor
-        displacement over the scene).
+      scene: the active scene coordinates, `num_integration_steps` leapfrog
+        steps of size step_size on the target. The initial evaluation reuses
+        the prior's value and score from the end of the step before (the
+        scene has not moved since, and the non-scene move's change of the
+        prior value is accounted for exactly), so it costs one likelihood
+        render; one prior evaluation at the chunk's first state seeds this.
+        That bookkeeping requires nuisance_log_prior to be exactly the
+        non-scene part of the target's log prior (novamac's model: both are
+        its log_prior_nuisance).
+      non-scene: the active non-scene coordinates with the scene held,
+        `nuisance_steps` leapfrog steps of size step_size_nuis on
+        nuisance_log_lik (make_nuisance_log_lik) + nuisance_log_prior
+        (make_nuisance_log_prior). These coordinates have their own
+        transition because one shared step size starves them: the scene's
+        coupled curvature pins it small, and with the Gauss-Newton mass
+        every coordinate then moves about step size x leapfrog steps of its
+        posterior width per transition. The gradient is taken with respect
+        to the non-scene entries only, so the renderer's adjoint with
+        respect to the scene pixels is never built, and the host prior is
+        not evaluated at all: with the scene fixed it is a constant.
 
-    predictor=False skips the predictor altogether (corrector-only annealing).
-
-    The prior's score at the state a corrector ends on is carried to the next
-    step: the predictor's first Heun stage uses it instead of evaluating the
-    prior again (carry_score; False re-evaluates, for testing). With
-    reuse_prior (t constant within the chunk, so predictor must be False) the
-    next corrector's initial evaluation reuses the carried prior value and
-    score as well and only renders the likelihood (Target.parts_cached): the
-    scene and t are unchanged, and the non-scene sub-step's change of the
-    prior value is accounted for exactly, provided nuisance_log_prior is the
-    non-scene part of the target's log prior (novamac's model: both are its
-    _nuisance_log_prior). Either way one prior evaluation at the chunk's
-    first state seeds the carry.
-
-    With `nuisance_log_prior` given (the Gaussian prior on everything but the
-    scene), each step is predictor -> HMC on the scene coordinates -> HMC on
-    the released non-scene coordinates with the scene held fixed, the latter
-    with its own step size `step_size_nuis` and `nuisance_steps` leapfrog
-    steps and its own acceptance (trace keys *_nuis). With `nuisance_log_lik`
-    (make_nuisance_log_lik) and the index arrays `nuisance_idx` / `scene_idx`
-    (numpy, complementary), that sub-step differentiates the likelihood with
-    respect to the non-scene coordinates only; without them it takes the
-    full gradient and masks the scene part (the renderer's scene adjoint is
-    then computed for nothing). Each sub-step is a
-    valid kernel for the joint target with the other block fixed. The
-    non-scene step sees the same scene the scene step does, x_hat (Tweedie
-    + mean correction), formed from the score the scene step already
-    computed, and its leapfrog needs only likelihood renders. Without it
-    (None) one HMC moves every released coordinate, as before.
+    trace is a dict of per-step arrays of shape (chains, chunk_steps):
+    logdensity, loglik, logprior (of the state the step returns, i.e. after
+    the non-scene move), accept_prob, log_alpha (log Metropolis ratio, -inf
+    if non-finite) and divergent (log_alpha < -1000) of the scene
+    transition, and accept_prob_nuis, log_alpha_nuis, divergent_nuis of the
+    non-scene one.
 
     max_abs_scene truncates the target to |x| <= max_abs_scene on the scene
-    coordinates: the leapfrog reflects at the box (fold the coordinate back
-    across however many walls it crossed, flip its momentum for an odd
-    number, which keeps the integrator volume preserving and reversible, so
-    no rejections at the wall; fold_into_box), the predictor reflects too,
-    and the density is -inf outside as a backstop. The scene is stored as
-    exp(x) in float32, which overflows at |x| ~ 88, so this keeps the chain
-    on representable values when the noise level is large (sigma ~ 27 at
-    t = 1 puts pixels beyond 88 at only 3.3 sigma). A hard wall without
-    reflection would not do: with many pixels near the wall almost every
-    proposal crosses it somewhere. Leave it at inf where the scene stays small.
+    coordinates, the same box the tether phase keeps the scene in. The scene
+    is stored as exp(x) in float32, which overflows at |x| ~ 88, so the box
+    keeps the chain on representable values. The leapfrog reflects at the
+    box: the coordinate is folded back across however many walls it crossed
+    and its momentum flipped for an odd number (fold_into_box), which keeps
+    the integrator volume preserving and reversible, so the wall causes no
+    rejections. A hard wall without reflection would not do: with many
+    pixels near the wall almost every proposal crosses it somewhere. The
+    density is -inf outside as a backstop. Leave it at inf where the scene
+    stays small.
 
     wall_idx / wall_center / wall_half put the same reflecting walls on other
     coordinates: x[wall_idx] stays within wall_center +- wall_half (arrays of
     one length; the target is truncated to that range). The leapfrog of
-    whichever sub-step moves those coordinates reflects there as it does at
-    the scene's box, so the density and its gradient agree everywhere the
+    whichever transition moves those coordinates reflects there as it does
+    at the scene's box, so the density and its gradient agree everywhere the
     chain can be, which a clipped coordinate (caskade's two-sided `valid`,
     clip with a straight-through gradient) does not give: beyond the clip the
     density is flat while the gradient is not, and a chain that gets there
     loses its acceptance. A coordinate that starts inside never leaves, so no
     backstop in the density is needed.
     """
-    L = num_integration_steps
+    scene_mask = jnp.asarray(scene_mask)
+    sidx, nidx = jnp.asarray(scene_idx), jnp.asarray(nuisance_idx)
     bound = jnp.asarray(max_abs_scene)
     walls = wall_idx is not None and len(wall_idx) > 0
     if walls:
         wall_idx = jnp.asarray(wall_idx)
         wall_center, wall_half = jnp.asarray(wall_center), jnp.asarray(wall_half)
-    if reuse_prior and predictor:
-        raise ValueError("reuse_prior needs predictor=False (t constant within the chunk)")
-    seed_carry = reuse_prior or (predictor and carry_score)
 
-    def _inside(val, x, scene_mask):
-        return jnp.where(jnp.all(jnp.abs(x) * scene_mask <= bound), val, -jnp.inf)
+    def in_box(val, x):
+        return jnp.where(jnp.all(jnp.abs(x) * scene_mask <= bound), val[0], -jnp.inf), val[1]
 
-    def _value_and_grad(x, t, extra_var, scene_mask):
-        (val, aux), g = target.value_and_grad(x, t, extra_var)
-        return (_inside(val, x, scene_mask), aux), g
+    def scene_value_and_grad(x):
+        (val, aux), g = target.value_and_grad(x, jnp.zeros((), x.dtype))
+        return (in_box(val, x), aux), g
 
-    def _value_and_grad_cached(x, t, extra_var, scene_mask, lp, score):
-        (val, aux), g = target.value_and_grad_cached(x, t, extra_var, lp, score)
-        return (_inside(val, x, scene_mask), aux), g
+    def scene_value_and_grad_cached(x, lp, score):
+        (val, aux), g = target.value_and_grad_cached(x, lp, score)
+        return (in_box(val, x), aux), g
 
-    predictor_step = make_predictor_step(target.prior_grad, sigma_fn, predictor_noise, bound)
+    def nuisance_value_and_grad(y):
+        # the gradient with respect to the non-scene entries only; the scene
+        # is a non-differentiated argument (see make_nuisance_log_lik) and
+        # the returned gradient is zero there
+        def logp(y_nuis):
+            ll = as_pair(nuisance_log_lik(y_nuis, y[sidx], jnp.zeros(())))
+            lpn = nuisance_log_prior(y.at[nidx].set(y_nuis))
+            hi, lo = dd_add(ll, as_pair(lpn))
+            return hi, (lo, (ll[0], lpn))
 
-    def single_chain(key, x, step_size, step_size_nuis, inv_mass0, ts, ts_prev, jj, t_release, scene_mask):
-        value_and_grad = lambda x, t, ev: _value_and_grad(x, t, ev, scene_mask)  # noqa: E731
-        if nuisance_log_prior is not None:
-            # the non-scene sub-step's target: likelihood at the (fixed) denoised
-            # scene + the Gaussian nuisance prior; no host prior evaluation
-            if nuisance_log_lik is None:
-                def _nuis_logp(y, t, ev):
-                    ll = target.log_lik(y, ev)
-                    lpn = nuisance_log_prior(y)
-                    return ll + lpn, (ll, lpn, jnp.zeros_like(y))
-                nuis_value_and_grad = jax.value_and_grad(_nuis_logp, has_aux=True)
-            else:
-                nidx = jnp.asarray(nuisance_idx)
-                sidx = jnp.asarray(scene_idx)
+        (hi, (lo, aux)), g_nuis = jax.value_and_grad(logp, has_aux=True)(y[nidx])
+        return ((hi, lo), aux), jnp.zeros_like(y).at[nidx].set(g_nuis)
 
-                def nuis_value_and_grad(y, t, ev):
-                    # gradient with respect to the non-scene entries only; the
-                    # scene enters as a non-differentiated argument (see
-                    # make_nuisance_log_lik), the returned gradient is zero there
-                    def logp(y_nuis):
-                        ll = nuisance_log_lik(y_nuis, y[sidx], ev)
-                        lpn = nuisance_log_prior(y.at[nidx].set(y_nuis))
-                        return ll + lpn, (ll, lpn, jnp.zeros_like(y))
+    def reflect(x):
+        # scene coordinates folded back into the box (no-op when the bound is
+        # inf), walled coordinates into their range; also returns which
+        # coordinates need their momentum flipped
+        x, flip = fold_into_box(x, bound, scene_mask)
+        if walls:
+            inside, flip_w = fold_into_box(x[wall_idx] - wall_center, wall_half, jnp.ones_like(wall_half))
+            x, flip = x.at[wall_idx].set(inside + wall_center), flip.at[wall_idx].set(flip_w)
+        return x, flip
 
-                    (val, aux), g_nuis = jax.value_and_grad(logp, has_aux=True)(y[nidx])
-                    return (val, aux), jnp.zeros_like(y).at[nidx].set(g_nuis)
+    def transition(key, x, start, inv_mass, active, step_size, n_leap, value_and_grad):
+        """One HMC transition of the coordinates in `active`: `n_leap` leapfrog
+        steps of size `step_size` on `value_and_grad`, with `start` its value
+        at x. Returns the new state, (log density, aux) there,
+        (accept_prob, log_alpha, divergent) and the aux of the initial state.
+        The log density and the kinetic energy are double-float pairs."""
+        velocity_scale = inv_mass * active
 
-        def reflect_scene(x):
-            # scene coordinates folded back into the box (no-op when bound = inf),
-            # walled coordinates into their range; also returns which
-            # coordinates need their momentum flipped
-            x, flip = fold_into_box(x, bound, scene_mask)
-            if walls:
-                inside, flip_w = fold_into_box(x[wall_idx] - wall_center, wall_half, jnp.ones_like(wall_half))
-                x, flip = x.at[wall_idx].set(inside + wall_center), flip.at[wall_idx].set(flip_w)
-            return x, flip
+        def kinetic(p):
+            return dd_sum(0.5 * velocity_scale * p * p)
 
-        def corrector(key, x, t, extra_var, inv_mass, active, step_size, n_leap, vg, vg0=None):
-            """One HMC transition on the coordinates in `active` with step size
-            `step_size`, `n_leap` leapfrog steps and target value_and_grad `vg`
-            (`vg0`, when given, evaluates the initial state instead)."""
-            velocity_scale = inv_mass * active
+        (lp0, aux0), g0 = start
+        key_momentum, key_accept = jax.random.split(key)
+        p = jax.random.normal(key_momentum, x.shape, x.dtype) / jnp.sqrt(inv_mass) * active
+        ke0 = kinetic(p)
 
-            def kinetic(p):
-                return 0.5 * jnp.sum(velocity_scale * p * p)
+        # Leapfrog: initial half kick, then n_leap x (drift, kick) with the
+        # final kick halved so consecutive half kicks are merged.
+        p = p + 0.5 * step_size * g0 * active
 
-            (lp0, aux0), g0 = (vg if vg0 is None else vg0)(x, t, extra_var)
-            key_momentum, key_accept = jax.random.split(key)
-            p = jax.random.normal(key_momentum, x.shape, x.dtype) / jnp.sqrt(inv_mass) * active
-            ke0 = kinetic(p)
+        def leap(i, state):
+            x, p, _, _ = state
+            x, reflected = reflect(x + step_size * velocity_scale * p)
+            p = jnp.where(reflected, -p, p)
+            (lp, aux), g = value_and_grad(x)
+            p = p + step_size * g * active * jnp.where(i == n_leap - 1, 0.5, 1.0)
+            return x, p, lp, aux
 
-            # Leapfrog: initial half kick, then n_leap x (drift, kick) with the
-            # final kick halved so consecutive half kicks are merged.
-            p = p + 0.5 * step_size * g0 * active
+        x1, p1, lp1, aux1 = jax.lax.fori_loop(0, n_leap, leap, (x, p, lp0, aux0))
+        ke1 = kinetic(p1)
 
-            def leap(i, state):
-                x, p, _, _ = state
-                x, reflected = reflect_scene(x + step_size * velocity_scale * p)
-                p = jnp.where(reflected, -p, p)
-                (lp, aux), g = vg(x, t, extra_var)
-                p = p + step_size * g * active * jnp.where(i == n_leap - 1, 0.5, 1.0)
-                return x, p, lp, aux
+        # The change of (log density - kinetic energy) between the two ends,
+        # from the pairs: the totals are 1e4 to 1e5 and a plain float32
+        # difference of them would carry the rounding of their sums (ddsum).
+        # The prior's typical per-pixel energy level is subtracted inside
+        # its sum as well (sampler.calibrate_prior_offset): its raw total
+        # is ~1e7.
+        log_alpha = dd_diff(lp1, lp0) - dd_diff(ke1, ke0)
+        log_alpha = jnp.where(jnp.isfinite(log_alpha), log_alpha, -jnp.inf)
+        # Recovery, not a Metropolis move: a chain whose current density is
+        # non-finite (which no valid state has) takes the first finite
+        # proposal instead of rejecting forever.
+        log_alpha = jnp.where(jnp.isfinite(lp0[0]) | ~jnp.isfinite(lp1[0] - ke1[0]), log_alpha, jnp.inf)
+        accept_prob = jnp.minimum(1.0, jnp.exp(log_alpha))
+        accept = jax.random.uniform(key_accept, dtype=x.dtype) < accept_prob
+        divergent = log_alpha < -1000.0
 
-            x1, p1, lp1, aux1 = jax.lax.fori_loop(0, n_leap, leap, (x, p, lp0, aux0))
-            ke1 = kinetic(p1)
+        x = jnp.where(accept, x1, x)
+        lp, aux = jax.tree.map(lambda new, old: jnp.where(accept, new, old), (lp1, aux1), (lp0, aux0))
+        return x, (lp, aux), (accept_prob, log_alpha, divergent), aux0
 
-            # lp is the log density with the prior's typical per-pixel energy
-            # level subtracted inside its sum (the sampler calibrates it per
-            # sigma), so the float32 totals stay small enough for this
-            # difference to be meaningful; the raw totals are ~1e7.
-            log_alpha = (lp1 - ke1) - (lp0 - ke0)
-            log_alpha = jnp.where(jnp.isfinite(log_alpha), log_alpha, -jnp.inf)
-            # Recovery, not a Metropolis move: a chain whose current density
-            # is non-finite (which no valid state has) takes the first finite
-            # proposal instead of rejecting forever.
-            log_alpha = jnp.where(jnp.isfinite(lp0) | ~jnp.isfinite(lp1 - ke1), log_alpha, jnp.inf)
-            accept_prob = jnp.minimum(1.0, jnp.exp(log_alpha))
-            accept = jax.random.uniform(key_accept, dtype=x.dtype) < accept_prob
-            divergent = log_alpha < -1000.0
-
-            x = jnp.where(accept, x1, x)
-            lp = jnp.where(accept, lp1, lp0)
-            ll = jnp.where(accept, aux1[0], aux0[0])
-            lpr = jnp.where(accept, aux1[1], aux0[1])
-            score = jnp.where(accept, aux1[2], aux0[2])
-            return x, (lp, ll, lpr, accept_prob, log_alpha, divergent), score, aux0
-
-        def step(carry, inputs):
-            # carry: the state, and the prior's value and score at it (the
-            # score on the scene is what the next step can reuse; see above)
-            x, lpr_c, score_c = carry
-            key, t, t_prev = inputs
-            key_pred, key_corr, key_nuis = jax.random.split(key, 3)
-            if predictor:
-                x, pred_rms = predictor_step(key_pred, x, t_prev, t, scene_mask, score_c if carry_score else None)
-            else:
-                pred_rms = jnp.zeros((), x.dtype)  # corrector only: HMC tracks the moving target by itself
-            extra_var = broaden_fn(t) * jj
-            # Frozen coordinates get no momentum, no velocity and no kicks,
-            # which is HMC restricted to the active subspace.
-            active = (t <= t_release).astype(x.dtype)
-            inv_mass = inv_mass0 + mass_sigma_frac * sigma_fn(t) ** 2 * scene_mask
-            vg0 = (lambda y, tt, ev: _value_and_grad_cached(y, tt, ev, scene_mask, lpr_c, score_c)) if reuse_prior else None
-            if nuisance_log_prior is None:
-                x, out, score, _ = corrector(key_corr, x, t, extra_var, inv_mass, active, step_size, L, value_and_grad, vg0)
-                out_n = (jnp.nan, jnp.nan, False)
-            else:
-                # scene sub-step on the scene coordinates only ...
-                x, out, score, _ = corrector(key_corr, x, t, extra_var, inv_mass, active * scene_mask, step_size, L, value_and_grad, vg0)
-                # ... then the released non-scene coordinates with the scene held
-                # at x_hat, the scene the likelihood sees (free: the score is the
-                # one the scene step ended on)
-                x_hat = x + target.shift(t, score)
-                y, out_n6, _, aux0_n = corrector(
-                    key_nuis, x_hat, t, extra_var, inv_mass, active * (1.0 - scene_mask), step_size_nuis, nuisance_steps,
-                    nuis_value_and_grad,
-                )
-                x = jnp.where(scene_mask > 0, x, y)  # scene coordinates keep their raw values
-                # the logged density describes the state returned: the likelihood
-                # after the non-scene move, and the prior with its nuisance part
-                # swapped (the host prior term is the scene step's, unchanged)
-                ll_new, lpn_new, lpn_old = out_n6[1], out_n6[2], aux0_n[1]
-                lpr_new = out[2] - lpn_old + lpn_new
-                out = (ll_new + lpr_new, ll_new, lpr_new) + out[3:]
-                out_n = (out_n6[3], out_n6[4], out_n6[5])
-            return (x, out[2], score), out + (pred_rms,) + out_n
+    def single_chain(key, x, step_size, step_size_nuis, inv_mass, active):
+        def step(carry, key):
+            # carry: the state, and the prior's value (a pair) and score at it
+            x, lpr, score = carry
+            # the step's key is split in three and the first is not used;
+            # changing the split changes every chain's random stream
+            _, key_scene, key_nuis = jax.random.split(key, 3)
+            x, (_, (_, lpr, score)), stats, _ = transition(
+                key_scene, x, scene_value_and_grad_cached(x, lpr, score), inv_mass, active * scene_mask, step_size,
+                num_integration_steps, scene_value_and_grad,
+            )  # fmt: skip
+            y, (_, (ll, lpn)), stats_nuis, (_, lpn_start) = transition(
+                key_nuis, x, nuisance_value_and_grad(x), inv_mass, active * (1.0 - scene_mask), step_size_nuis,
+                nuisance_steps, nuisance_value_and_grad,
+            )  # fmt: skip
+            x = jnp.where(scene_mask > 0, x, y)  # the scene is the scene transition's
+            # the logged density describes the state returned: the likelihood
+            # after the non-scene move, and the prior with its non-scene part
+            # swapped (the host prior term is the scene transition's, unchanged)
+            lpr = dd_add(lpr, as_pair(lpn - lpn_start))
+            return (x, lpr, score), (ll + lpr[0], ll, lpr[0]) + stats + stats_nuis
 
         keys = jax.random.split(key, chunk_steps)
-        if seed_carry:
-            lpr0, score0 = target.prior_vg(x, ts_prev[0])
-        else:
-            lpr0, score0 = jnp.zeros((), x.dtype), jnp.zeros_like(x)
-        (x, _, _), (lp, ll, lpr, acc, la, div, prms, acc_n, la_n, div_n) = jax.lax.scan(step, (x, lpr0, score0), (keys, ts, ts_prev))
+        lpr0, score0 = target.prior_vg(x, jnp.zeros((), x.dtype))
+        (x, _, _), (lp, ll, lpr, acc, la, div, acc_n, la_n, div_n) = jax.lax.scan(step, (x, lpr0, score0), keys)
         trace = {
             "logdensity": lp, "loglik": ll, "logprior": lpr,
-            "accept_prob": acc, "log_alpha": la, "divergent": div, "predictor_rms": prms,
+            "accept_prob": acc, "log_alpha": la, "divergent": div,
             "accept_prob_nuis": acc_n, "log_alpha_nuis": la_n, "divergent_nuis": div_n,
         }  # fmt: skip
         return x, trace
 
-    return jax.jit(jax.vmap(single_chain, in_axes=(0, 0, 0, 0, None, None, None, None, None, None)))
-
-
-# Re-noise move
-#####################################################################
-def make_renoise_fn(target, broaden_fn, sigma_fn, scene_mask, residual_var_fn=None, max_abs_scene=jnp.inf):
-    """
-    Jitted, chain-vmapped Metropolis move that redraws the scene's noise:
-
-        renoise(keys, x, t, jj) -> (x, accepted, log_alpha, logdensity, parts)
-
-    parts (chains, 3) splits log_alpha into the likelihood change, the prior
-    change and the proposal-density ratio log q(x|x') - log q(x'|x).
-
-    The proposal takes the Tweedie estimate of the clean scene at the
-    current state, D(x) = x + sigma_t^2 * score(x), and noises it back up
-    to the current level, x' = D(x) + w_t * eps on the scene coordinates
-    (the others unchanged), with w_t^2 = sigma_t^2 + residual_var_fn(t). It
-    is accepted with the exact Metropolis ratio
-
-        pi_t(x') q(x | x') / (pi_t(x) q(x' | x)),
-
-    q(. | y) the Gaussian of width w_t about D(y), so the reverse density is
-    evaluated at D(x').
-
-    residual_var_fn(t) is the denoiser's residual variance, the scatter of
-    the clean scene about its Tweedie estimate (the broadening's log
-    variance, sigma^2 s^2 / (sigma^2 + s^2) with s the prior's data scale;
-    None = 0). With it the proposal is, for a Gaussian prior, exactly the
-    Gibbs move "draw the clean scene given x_t, then noise it to sigma_t",
-    accepted always; without it the proposal contracts onto D(x) and the
-    ratio rejects it once sigma_t is small against the number of pixels.
-    The point of the move is a chain stuck with a poor noise realisation:
-    the proposal depends on x only through D(x), so the noise is replaced
-    wholesale instead of being diffused away pixel by pixel by HMC steps
-    that are tiny at large sigma_t. The scene is clipped to
-    |x| <= max_abs_scene like the leapfrog's box; the proposal densities
-    use the clipped values.
-    """
-    scene_mask = jnp.asarray(scene_mask)
-    bound = jnp.asarray(max_abs_scene)
-
-    def single(key, x, t, jj):
-        extra_var = broaden_fn(t) * jj
-        s = sigma_fn(t)
-        w = jnp.sqrt(s**2 + (residual_var_fn(t) if residual_var_fn is not None else 0.0))
-        ll0, lp0, _, score0 = target.parts(x, t, extra_var)
-        d0 = x + s**2 * score0 * scene_mask
-        key_eps, key_u = jax.random.split(key)
-        eps = jax.random.normal(key_eps, x.shape, x.dtype)
-        x1 = jnp.where(scene_mask > 0, jnp.clip(d0 + w * eps, -bound, bound), x)
-        ll1, lp1, _, score1 = target.parts(x1, t, extra_var)
-        d1 = x1 + s**2 * score1 * scene_mask
-        log_q_fwd = -0.5 * jnp.sum((((x1 - d0) * scene_mask) / w) ** 2)
-        log_q_rev = -0.5 * jnp.sum((((x - d1) * scene_mask) / w) ** 2)
-        log_alpha = (ll1 + lp1) - (ll0 + lp0) + log_q_rev - log_q_fwd
-        log_alpha = jnp.where(jnp.isfinite(log_alpha), log_alpha, -jnp.inf)
-        accept = jnp.log(jax.random.uniform(key_u, dtype=x.dtype)) < log_alpha
-        x = jnp.where(accept, x1, x)
-        parts = jnp.stack([ll1 - ll0, lp1 - lp0, log_q_rev - log_q_fwd])
-        return x, accept, log_alpha, jnp.where(accept, ll1 + lp1, ll0 + lp0), parts
-
-    return jax.jit(jax.vmap(single, in_axes=(0, 0, None, None)))
+    return jax.jit(jax.vmap(single_chain, in_axes=(0, 0, 0, 0, None, None)))
 
 
 # Score diagnostics
 #####################################################################
-def make_score_fn(target, broaden_fn, scene_idx):
+def make_score_fn(target, scene_idx):
     """
-    Jitted, chain-vmapped: score(x, t, jj, inv_mass) -> (scores, logdensity)
-    with scores (chains, len(SCORE_FIELDS)) and logdensity (chains,) the
-    target's value at x (the states handed in, e.g. after the Gibbs refresh).
-    The likelihood part is the force the corrector uses (at the denoised scene).
+    Jitted, chain-vmapped: score(x, inv_mass) -> (scores, logdensity) at
+    t = 0, with scores (chains, len(SCORE_FIELDS)) and logdensity (chains,)
+    the target's value at x (the states handed in, e.g. after the linear
+    refresh). inv_mass (dim,) is the metric of the metric-weighted norms. The
+    norms of the likelihood's and the prior's gradients and their cosine on
+    the scene show which term drives the chain and whether the two pull
+    against each other.
     """
     scene_idx = jnp.asarray(scene_idx)
 
-    def single(x, t, jj, inv_mass):
-        ll, lp, gl, gp = target.parts(x, t, broaden_fn(t) * jj)
+    def single(x, inv_mass):
+        ll, lp, gl, gp = target.parts(x, jnp.zeros((), x.dtype))
         gls, gps, ms = gl[scene_idx], gp[scene_idx], inv_mass[scene_idx]
         norm = lambda v: jnp.sqrt(jnp.sum(v * v))
         mnorm = lambda v: jnp.sqrt(jnp.sum(ms * v * v))
         cos = jnp.sum(gls * gps) / (norm(gls) * norm(gps) + jnp.finfo(x.dtype).tiny)
         return jnp.stack([norm(gl), norm(gp), norm(gls), norm(gps), mnorm(gls), mnorm(gps), cos]), ll + lp
 
-    return jax.jit(jax.vmap(single, in_axes=(0, None, None, None)))
+    return jax.jit(jax.vmap(single, in_axes=(0, None)))
 
 
 # Step size adaptation (host side)
@@ -1025,23 +679,23 @@ def settled_step_size(step_sizes, acceptances, current, target=0.65, tol=0.05):
     return np.where(n > 0, median, np.asarray(current, dtype=float))
 
 
-def release_inverse_mass(curvature, fallback):
-    """Inverse mass for a block from its curvature: 1 / curvature where the
-    curvature is positive, the fallback elsewhere."""
-    curvature = np.asarray(curvature, dtype=np.float64)
-    return np.where(curvature > 0, 1.0 / np.maximum(curvature, 1e-30), fallback)
-
-
 # Exact refresh of the linear parameters (sky levels, point source fluxes)
 #####################################################################
-def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, extra_jitter=1e-6):
+def make_linear_gibbs_fn(images, data, weight, lin, extra_jitter=1e-6, noise=None, quad_nodes=7):
     """
-    Build the jitted, chain-vmapped Gibbs-type refresh of the coordinates
-    that enter the model image linearly in their physical value: the per-image
-    sky level (identity transform) and the point source fluxes (log transform
-    in the unconstrained vector).
+    Build the jitted, chain-vmapped linear refresh: a Gibbs-type move of the
+    coordinates that enter the model image linearly in their physical value,
+    the per-image sky level (identity transform) and the point source fluxes
+    (log transform in the unconstrained vector).
 
-        gibbs(keys, x, t, jj, active) -> (x_new, accepted_fraction, c_mean, c_cov)
+        gibbs(keys, x, extra_var, active) -> (x_new, accepted_fraction, c_mean, c_cov)
+
+    keys and x (chains, dim) carry the chain axis, and so does extra_var
+    (chains, n_data): the variance added to every data pixel's own for that
+    chain, i.e. the likelihood the chain currently samples (the softened one
+    of its level in the tether phase, zeros in the hold). `active` (K,) is 1
+    for the linear coordinates that are currently free; the others stay put
+    and act as part of the base.
 
     `lin` is a dict of per-coordinate arrays (K,): idx (flat index in x),
     group (coordinates in one group have disjoint image support, e.g. the sky
@@ -1050,17 +704,17 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
     prior_mean / prior_prec (Gaussian prior in the unconstrained coordinate,
     precision 0 where there is none), optionally prior_slope (a term slope x
     the unconstrained coordinate in the log prior: 1 for a log coordinate
-    whose prior is flat in the physical value); plus pix_image (NHW,), the image index
-    of every flattened data pixel, and n_images. The Metropolis-Hastings test
-    is made per image (the conditional is block diagonal across images), and
-    accepted_fraction is the fraction of images with a released coordinate
-    whose refresh was accepted. `active` (K,) is 1 for coordinates that
-    are currently free; the others stay put and act as part of the base.
+    whose prior is flat in the physical value); plus pix_image (n_data,), the
+    image index of every flattened data pixel, and n_images
+    (sampler.linear_coordinates builds it). The Metropolis-Hastings test is
+    made per image (the conditional is block diagonal across images), and
+    accepted_fraction is the fraction of images with a free coordinate whose
+    refresh was accepted.
 
     With everything else fixed, image = base + Phi c, so the likelihood is
     exactly Gaussian in the physical values c: precision A = Phi^T W Phi,
-    mean c_hat = A^{-1} Phi^T W r with r the data minus the base and W the
-    (broadened) inverse variance. Phi comes from one JVP per group (the
+    mean c_hat = A^{-1} Phi^T W r with r the data minus the base and
+    W = 1 / (variance + extra_var). Phi comes from one JVP per group (the
     columns of a group are separated by image afterwards). The draw
     c' ~ N(c_hat, A^{-1}) is an independence proposal; the likelihood
     ratio cancels against the proposal exactly, leaving the prior ratio and,
@@ -1073,23 +727,56 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
     proposal that sends a flux below zero is rejected for that image only
     (the model forbids it; for a faint epoch that happens often and must
     not block the other epochs).
+
     A ridge is added to A's diagonal so a column without support stays
     solvable: `extra_jitter` x that coordinate's own diagonal entry (1 where
     the entry is zero). It is per coordinate because the entries carry
     different units (sky and flux) and the frozen coordinates' placeholder
-    1 must not set the scale: a ridge of 1e-6 x the mean diagonal was 3 to
-    15% of the flux precisions with the sky frozen, which pulled the
-    proposals that much toward zero. The proposal differs from the
-    likelihood conditional by exp(-sum(jitter c^2) / 2), and the acceptance
-    ratio carries the matching term, so the move stays exact. A Gaussian
-    prior on an identity coordinate (a sky level) is conjugate and is part
-    of the proposal; one on a log coordinate enters the acceptance ratio.
-    c_mean and c_cov are the mean and covariance of that Gaussian proposal
-    (the conditional of the physical values given the rest of the state
-    under the likelihood and the sky prior, before the flux prior and the
-    positivity constraint), not posterior moments. `denoise(x, t)` (Target.denoise) gives the scene the likelihood
-    sees; the base image and the columns are rendered there.
+    1 must not set the scale: a ridge relative to the mean diagonal can be
+    several percent of the flux precisions, which pulls their proposals that
+    much toward zero. The proposal differs from the likelihood conditional
+    by exp(-sum(jitter c^2) / 2), and the acceptance ratio carries the
+    matching term, so the move stays exact. A Gaussian prior on an identity
+    coordinate (a sky level) is conjugate and is part of the proposal; one
+    on a log coordinate enters the acceptance ratio.
+
+    c_mean and c_cov are the mean and covariance of the conditional of the
+    physical values given the rest of the state under the likelihood and
+    the sky prior, before the flux prior and the positivity constraint (not
+    posterior moments). With a fixed variance plane that conditional is the
+    Gaussian proposal itself.
+
+    `noise` (build_likelihood's model.meta.noise: flattened "floor", "gain"
+    and "vmin") is the noise model of a likelihood whose variance follows
+    the model image, floor + gain * max(image, 0). The image depends on c,
+    so the conditional is no longer Gaussian: the proposal is the Gaussian
+    above with the weights of the current state, and the acceptance carries
+    everything explicitly, per image: the likelihood ratio with each state's
+    own variances (and the ln variance term), the prior ratio (the sky's
+    Gaussian prior included), the Jacobian, and the ratio of the reverse
+    proposal (built with the weights of the proposed state) to the forward
+    one. `weight` then only marks the usable pixels.
+
+    The proposal's mean and covariance are then not the conditional's: its
+    weights are those of the state the chain happens to be in, and the
+    conditional is skewed. c_mean and c_cov are the conditional's own,
+    integrated by Gauss-Hermite quadrature about the proposal: `quad_nodes`
+    nodes along each of an image's linear coordinates in the proposal's
+    whitened frame (a tensor grid over the groups, quad_nodes^groups
+    evaluations of the conditional likelihood, which needs no new render:
+    the image is linear in these coordinates), each weighted by the ratio of
+    the conditional to the proposal there.
     """
+    if noise is not None:
+        n_floor, n_gain, n_vmin = (jnp.asarray(noise[k], data.dtype) for k in ("floor", "gain", "vmin"))
+        valid = (weight > 0).astype(data.dtype)
+        # Gauss-Hermite nodes for the conditional's moments: a tensor grid over the groups (an image has at most
+        # one coordinate of each group), with the log weights of the standard normal
+        gh_z, gh_w = np.polynomial.hermite_e.hermegauss(int(quad_nodes))
+        n_g = int(np.asarray(lin["group"]).max()) + 1
+        pick = np.stack(np.meshgrid(*[np.arange(len(gh_z))] * n_g, indexing="ij"), axis=-1).reshape(-1, n_g)
+        quad_z = jnp.asarray(gh_z[pick], data.dtype)  # (Q, G)
+        quad_logw = jnp.asarray(np.log(gh_w / gh_w.sum())[pick], data.dtype)  # (Q, G)
     lin_idx = jnp.asarray(lin["idx"])
     lin_group = np.asarray(lin["group"])
     lin_image = jnp.asarray(lin["image"])
@@ -1103,27 +790,122 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
     group_of = jnp.asarray(lin_group)
     K = len(lin["idx"])
 
-    def columns(x_hat):
-        """Phi (K, NHW): the image response per unit physical value, and c (K,)."""
-        c = jnp.where(lin_is_log, jnp.exp(x_hat[lin_idx]), x_hat[lin_idx])
+    def columns(x):
+        """Phi (K, n_data): the image response per unit physical value, and c (K,)."""
+        c = jnp.where(lin_is_log, jnp.exp(x[lin_idx]), x[lin_idx])
         dcdx = jnp.where(lin_is_log, c, 1.0)
         rows = []
         for g in range(n_groups):
-            v = jnp.zeros_like(x_hat).at[lin_idx].add(jnp.where(group_of == g, 1.0, 0.0).astype(x_hat.dtype))
-            rows.append(jax.jvp(images, (x_hat,), (v,))[1])
-        J = jnp.stack(rows)  # (G, NHW), d image / d x along each group
-        same_image = (pix_image[None, :] == lin_image[:, None]).astype(x_hat.dtype)
+            v = jnp.zeros_like(x).at[lin_idx].add(jnp.where(group_of == g, 1.0, 0.0).astype(x.dtype))
+            rows.append(jax.jvp(images, (x,), (v,))[1])
+        J = jnp.stack(rows)  # (G, n_data), d image / d x along each group
+        same_image = (pix_image[None, :] == lin_image[:, None]).astype(x.dtype)
         phi = J[group_of] * same_image / dcdx[:, None]
         return phi, c
 
-    def single(key, x, t, jj, active):
+    def solve(phi_a, w, r, c, active):
+        """The Gaussian of the linear coordinates under the weights w: the Cholesky factor of its precision (ridge
+        and conjugate sky prior included, see the docstring) and its mean."""
+        pw = phi_a * w[None, :]
+        A = pw @ phi_a.T
+        support = jnp.diagonal(A)
+        jitter = active * jnp.where(support > 0, extra_jitter * support, 1.0)
+        conj = jnp.where(lin_is_log, 0.0, prior_prec) * active
+        A = A + jnp.diag(1.0 - active + jitter + conj)
+        b = pw @ r + (1.0 - active) * c + conj * prior_mean
+        L = jnp.linalg.cholesky(A)
+        return L, jax.scipy.linalg.cho_solve((L, True), b)
+
+    def conditional_moments(phi_a, img, var, extra_var, L, c_mean, c_cov, c, active):
+        """Mean and covariance of the conditional of the linear coordinates under the noise model (likelihood and
+        the sky's Gaussian prior), by quadrature about the Gaussian proposal N(c_mean, (L L^T)^-1) built at the
+        state with image `img` and variances `var`. Per image: the proposal's precision is block diagonal across
+        images and its Cholesky factor has no fill between them, so a node z of the whitened frame moves each
+        image's coordinates by that image's z alone."""
+        conj = jnp.where(lin_is_log, 0.0, prior_prec) * active
+        img_0 = img + phi_a.T @ (c_mean - c)  # the proposal's centre: every node is compared with it pixel by pixel (float32)
+        var_0 = jnp.maximum(n_floor + n_gain * jnp.maximum(img_0, 0.0), n_vmin) + extra_var
+
+        def node(zg):
+            zk = zg[group_of] * active
+            dc = jax.scipy.linalg.solve_triangular(L, zk, trans=1, lower=True)
+            img_j = img_0 + phi_a.T @ dc
+            var_j = jnp.maximum(n_floor + n_gain * jnp.maximum(img_j, 0.0), n_vmin) + extra_var
+            d_lik = -0.5 * valid * ((data - img_j) ** 2 / var_j - (data - img_0) ** 2 / var_0 + jnp.log(var_j / var_0))
+            d_prior = -0.5 * conj * ((c_mean + dc - prior_mean) ** 2 - (c_mean - prior_mean) ** 2)
+            # ln(conditional / proposal) per image, up to a constant: the proposal is exp(-|z|^2 / 2) in this frame
+            return dc, jax.ops.segment_sum(d_lik, pix_image, n_images) + jax.ops.segment_sum(d_prior + 0.5 * zk**2, lin_image, n_images)
+
+        dc, log_ratio = jax.vmap(node)(quad_z)  # (Q, K), (Q, n_images)
+        log_w = jnp.sum(quad_logw, axis=1)[:, None] + log_ratio
+        w = jnp.exp(log_w - jnp.max(log_w, axis=0, keepdims=True))
+        w = (w / jnp.sum(w, axis=0, keepdims=True))[:, lin_image]  # (Q, K): the weights of each coordinate's image
+        shift = jnp.sum(w * dc, axis=0)
+        dev = dc - shift[None, :]
+        same_image = lin_image[:, None] == lin_image[None, :]
+        cov = jnp.where(same_image, (w * dev).T @ dev, 0.0)
+        # a frozen coordinate, or one without support in the data, keeps the proposal's (placeholder) entries
+        support = jnp.sum(phi_a**2 * (valid / var)[None, :], axis=1)
+        ok = (active > 0) & (support > 0) & jnp.isfinite(shift)
+        both = ok[:, None] & ok[None, :] & jnp.all(jnp.isfinite(cov))
+        return jnp.where(ok, c_mean + shift, c_mean), jnp.where(both, cov, c_cov)
+
+    def single_noise(key, x, extra_var, active):
+        """The refresh under the noise model: a Metropolis-Hastings move per image whose proposal depends on the
+        current state through the weights."""
         key_z, key_u = jax.random.split(key)
-        # the linear coordinates are not scene coordinates, so x_hat differs from x only on the scene
-        x_hat = jax.lax.stop_gradient(denoise(x, t)) if denoise is not None else x
-        phi, c = columns(x_hat)
-        w = weight / (1.0 + broaden_fn(t) * jj * weight)  # 1 / (var + extra_var); masked pixels stay 0
+        phi, c = columns(x)
         phi_a = phi * active[:, None]
-        r = data - images(x_hat) + phi_a.T @ c  # data minus the base image
+        img = images(x)
+        r = data - img + phi_a.T @ c  # data minus the base image
+        var = jnp.maximum(n_floor + n_gain * jnp.maximum(img, 0.0), n_vmin) + extra_var
+        L, c_mean = solve(phi_a, valid / var, r, c, active)
+        c_cov = jax.scipy.linalg.cho_solve((L, True), jnp.eye(K, dtype=x.dtype))
+        z = jax.random.normal(key_z, (K,), x.dtype) * active
+        c_new = c_mean + jax.scipy.linalg.solve_triangular(L, z, trans=1, lower=True)
+        q_mean, q_cov = conditional_moments(phi_a, img, var, extra_var, L, c_mean, c_cov, c, active)
+        x_lin = x[lin_idx]
+        x_lin_new = jnp.where(lin_is_log, jnp.log(jnp.where(c_new > 0, c_new, 1.0)), c_new)
+        x_lin_new = jnp.where(active > 0, x_lin_new, x_lin)
+        # the proposed state's image, variances and its own Gaussian (the reverse proposal)
+        img_new = img + phi_a.T @ (c_new - c)
+        var_new = jnp.maximum(n_floor + n_gain * jnp.maximum(img_new, 0.0), n_vmin) + extra_var
+        L_new, c_mean_new = solve(phi_a, valid / var_new, r, c_new, active)
+        # likelihood ratio per image, pixel by pixel before the sum (float32)
+        d_lik = -0.5 * valid * ((data - img_new) ** 2 / var_new - (data - img) ** 2 / var + jnp.log(var_new / var))
+        log_alpha = jax.ops.segment_sum(d_lik, pix_image, n_images)
+        # proposal ratio ln q(c | c') - ln q(c' | c): each precision is block diagonal across images, so the
+        # quadratic form (d_k (A d)_k summed over an image's coordinates) and the log determinant (ln L_kk summed
+        # over them: a Cholesky factor has no fill between unconnected blocks) both split per image
+        fwd, rev = c_new - c_mean, c - c_mean_new
+        A_fwd, A_rev = L @ (L.T @ fwd), L_new @ (L_new.T @ rev)
+        per_coord = (
+            -0.5 * rev * A_rev + jnp.log(jnp.diagonal(L_new))
+            + 0.5 * fwd * A_fwd - jnp.log(jnp.diagonal(L))
+            # priors: Gaussian on the unconstrained coordinate (a sky level's is on its physical value, the same thing) and the flux slope
+            - 0.5 * prior_prec * ((x_lin_new - prior_mean) ** 2 - (x_lin - prior_mean) ** 2)
+            + prior_slope * (x_lin_new - x_lin)
+            + jnp.where(lin_is_log & (active > 0), x_lin - x_lin_new, 0.0)  # Jacobian of c = exp(x)
+        )  # fmt: skip
+        per_coord = jnp.where(active > 0, per_coord, 0.0)
+        bad = (active > 0) & ((lin_is_log & (c_new <= 0)) | ~jnp.isfinite(c_new) | ~jnp.isfinite(per_coord))
+        log_alpha = log_alpha + jax.ops.segment_sum(jnp.where(bad, 0.0, per_coord), lin_image, n_images)
+        n_bad = jax.ops.segment_sum(bad.astype(x.dtype), lin_image, n_images)
+        n_active = jax.ops.segment_sum(active, lin_image, n_images)
+        log_alpha = jnp.where((n_bad > 0) | ~jnp.isfinite(log_alpha), -jnp.inf, log_alpha)
+        u = jax.random.uniform(key_u, (n_images,), dtype=x.dtype)
+        accept_image = (jnp.log(u) < log_alpha) & (n_active > 0)
+        x_out = x.at[lin_idx].set(jnp.where(accept_image[lin_image], x_lin_new, x_lin))
+        frac = jnp.sum(accept_image) / jnp.maximum(jnp.sum(n_active > 0), 1.0)
+        return x_out, frac, q_mean, q_cov
+
+    def single(key, x, extra_var, active):
+        """The refresh with a fixed variance plane: an independence proposal from the Gaussian conditional."""
+        key_z, key_u = jax.random.split(key)
+        phi, c = columns(x)
+        w = weight / (1.0 + extra_var * weight)  # 1 / (var + extra_var); masked pixels stay 0
+        phi_a = phi * active[:, None]
+        r = data - images(x) + phi_a.T @ c  # data minus the base image
         pw = phi_a * w[None, :]
         A = pw @ phi_a.T
         support = jnp.diagonal(A)
@@ -1161,8 +943,8 @@ def make_linear_gibbs_fn(images, data, weight, broaden_fn, lin, denoise=None, ex
         accept_image = (jnp.log(u) < log_alpha) & (n_active > 0)
         accept_coord = accept_image[lin_image]
         x_out = x.at[lin_idx].set(jnp.where(accept_coord, x_lin_new, x_lin))
-        # fraction of the images with a released coordinate whose refresh was accepted
+        # fraction of the images with a free coordinate whose refresh was accepted
         frac = jnp.sum(accept_image) / jnp.maximum(jnp.sum(n_active > 0), 1.0)
         return x_out, frac, c_mean, c_cov
 
-    return jax.jit(jax.vmap(single, in_axes=(0, 0, None, None, None)))
+    return jax.jit(jax.vmap(single if noise is None else single_noise, in_axes=(0, 0, 0, None)))

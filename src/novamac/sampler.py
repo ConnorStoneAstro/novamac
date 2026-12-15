@@ -1,14 +1,14 @@
 """
-Pieces of the annealed sampler that the Novamac class assembles: the
-schedule, the parameter blocks and their release rules, the prior energy
-offset, the linear-coordinate table for the Gibbs refresh, the setup mass
-matrix, the initial step size search and the chain-file writers. The method
-itself is described in hmc.py; the loop that runs it is Novamac.sample.
+The setup pieces Novamac.sample assembles around the kernels: the diffusion
+time a run starts from, the parameter blocks, the prior energy offset, the
+residual variance of the denoised scene, the data and linear-coordinate
+tables for the linear refresh, the mass matrix and the chain-file writers.
+The kernels are in tether.py (the tether phase) and hmc.py (the hold); the
+loop is Novamac.sample (inference.py).
 """
 
-import os
-
 import inspect
+import os
 
 import caskade as ck
 import jax
@@ -17,10 +17,11 @@ import numpy as np
 
 from ._backend import DTYPE
 from .hmc import block_indices, flat_index, make_gauss_newton_fn, sampler_sde
+from .psf import psf_params
 from .utils import log
 
 
-# Schedule
+# Noise schedule
 #####################################################################
 def start_time(sde, sigma_start):
     """t at which sigma(t) = sigma_start on the prior's VE schedule (1 if sigma_start is None)."""
@@ -32,106 +33,45 @@ def start_time(sde, sigma_start):
     return t
 
 
-def plateau_lengths(plateau_at, plateau_steps):
-    """(fractions of t_start in anneal order, highest first; steps per plateau)
-    from plateau_at (a number or a sequence) and plateau_steps (one number
-    for every plateau, or one per plateau in anneal order). Both empty
-    without plateaus (no plateau_steps above 0)."""
-    steps = np.atleast_1d(np.asarray(plateau_steps, dtype=int))
-    if not np.any(steps > 0):
-        return np.zeros(0), np.zeros(0, dtype=int)
-    fractions = [] if plateau_at is None else np.atleast_1d(np.asarray(plateau_at, dtype=float))
-    if len(fractions) == 0 or np.any((fractions <= 0.0) | (fractions > 1.0)):
-        raise ValueError(f"plateau_at={plateau_at} must be fractions of t_start in (0, 1] when plateau_steps > 0")
-    fractions = np.asarray(sorted(set(fractions.tolist()), reverse=True))  # highest t first: anneal order
-    if len(steps) not in (1, len(fractions)) or np.any(steps < 0):
-        raise ValueError(f"plateau_steps={plateau_steps} must be one number or one non-negative number per plateau ({len(fractions)})")
-    return fractions, np.broadcast_to(steps, fractions.shape).copy()
-
-
-def build_schedule(t_start, warmup_steps, anneal_steps, hold_steps, plateau_at=None, plateau_steps=0):
-    """The diffusion time per step: warmup_steps at t_start, linear to 0
-    over anneal_steps, hold at 0. With plateau_steps > 0 the anneal pauses
-    at each of the fractions of t_start in plateau_at (a number or a
-    sequence) for plateau_steps steps (one number, or one per plateau in
-    anneal order, highest t first): each pause sits right after the first
-    anneal step whose t is <= that fraction times t_start, so the anneal
-    phase is anneal_steps + the plateaus' total long. Returns (t per step,
-    the plateaus' first steps as an int array, empty without plateaus)."""
-    anneal = t_start * (1.0 - np.arange(1, anneal_steps + 1) / anneal_steps)
-    starts = []
-    fractions, lengths = plateau_lengths(plateau_at, plateau_steps)
-    if len(fractions):
-        pieces, k0, paused = [], 0, 0
-        for frac, n in zip(fractions, lengths):
-            # the first anneal step at or below the fraction, with a tolerance so a
-            # fraction that lands exactly on a step (k/17 with 4352 steps) is not
-            # pushed one step late by rounding, which would break the whole-chunk
-            # ramps of ramp_predictor_only
-            k = int(np.argmax(anneal <= frac * t_start * (1.0 + 1e-9)))
-            starts.append(warmup_steps + k + 1 + paused)
-            pieces += [anneal[k0 : k + 1], np.full(n, anneal[k])]
-            k0, paused = k + 1, paused + int(n)
-        anneal = np.concatenate(pieces + [anneal[k0:]])
-    return np.concatenate([np.full(warmup_steps, t_start), anneal, np.zeros(hold_steps)]), np.asarray(starts, dtype=int)
-
-
-def ramp_chunks(ts, ts_prev, chunk_bounds, below_t=np.inf):
-    """Per chunk, whether every step of it lowers t (a ramp chunk) as opposed
-    to none of them (warmup, plateau, hold), and the chunk starts at or below
-    `below_t` (the t it ramps down from; inf = every ramp chunk). A chunk that
-    mixes ramp and fixed-t steps is an error: the predictor-only ramps
-    (Novamac.ramp_predictor_only) run a whole chunk one way or the other, so
-    the warmup, every ramp segment and every plateau must be whole chunks
-    (multiples of chunk_steps)."""
-    ts, ts_prev = np.asarray(ts), np.asarray(ts_prev)
-    ramp = ts < ts_prev
-    out = []
-    for s0, s1 in chunk_bounds:
-        r = ramp[s0:s1]
-        if r.any() and not r.all():
-            raise ValueError(
-                f"chunk {s0}-{s1} mixes anneal ramp and fixed-t steps; with ramp_predictor_only the warmup, "
-                "every ramp segment and every plateau must be whole chunks (e.g. plateau_steps and "
-                "anneal_steps / (number of plateaus + 1) multiples of chunk_steps)"
-            )
-        out.append(bool(r.all()) and float(ts_prev[s0:s1].max()) <= below_t)
-    return np.asarray(out)
-
-
 # Parameter blocks
 #####################################################################
 class Block:
-    """A frozen-then-released set of coordinates. `groups` partitions `idx`
-    into sets that share no data pixels / are decoupled in the Hessian (one
-    probe each, see hmc.make_gauss_newton_fn and make_block_curvature_fn).
-    Released at t <= t_earliest if the curvature criterion is met (probed
-    periodically), at t <= t_latest regardless; t_latest == t_earliest means
-    an unconditional release."""
+    """A named set of non-scene coordinates that is released together: frozen
+    while the diffusion time of the chain's level is above `t_release`, free
+    from then on (np.inf, or None given: free from the start; -np.inf after
+    freeze(): never moves). `groups` partitions `idx` into sets of coordinates
+    that share no data pixels, one Gauss-Newton probe each
+    (hmc.make_gauss_newton_fn). `released_chunk` is for the loop to record
+    the chunk at which the block was released."""
 
-    def __init__(self, name, groups, t_earliest, t_latest=None):
+    def __init__(self, name, groups, t_release):
         self.name = name
         self.groups = [np.asarray(g, dtype=int) for g in groups]
         self.idx = np.concatenate(self.groups)
-        self.t_earliest = np.inf if t_earliest is None else float(t_earliest)
-        self.t_latest = self.t_earliest if t_latest is None else float(t_latest)
-        assert self.t_latest <= self.t_earliest, f"{name}: latest release must not precede earliest"
-        self.released_chunk = None  # chunk index at which the block was released
-        self.last_probe_chunk = None
+        self.t_release = np.inf if t_release is None else float(t_release)
+        self.released_chunk = None
 
     def freeze(self):
-        self.t_earliest = self.t_latest = -np.inf
+        self.t_release = -np.inf
 
 
 BLOCK_NAMES = ("scene_scale", "sky", "alignment", "ps_flux", "ps_center", "psf")
 
 
-def parameter_blocks(model, release_t, release_latest_t):
+def parameter_blocks(model, release_t):
     """The non-scene blocks with their decoupled groups: per-image parameters
     decouple across images (the likelihood is a sum over images), so one
-    group per parameter type / component."""
+    group per parameter type / component. `release_t` maps block names to
+    their t_release (a block it does not name is free from the start). Blocks
+    without coordinates are left out."""
     pix = model.models.pixelated_batch_model.model
-    psf, sky = pix.psf, model.models.sky_batch_model.model
+    sky = model.models.sky_batch_model.model
+    if model.meta.psf_kind == "basis":  # one group per mode: the coefficients of a mode, one per image
+        coef = psf_params(model)["coef"]
+        psf_groups = [np.array([i for i, (p, ix) in enumerate(flat_index(model)) if p is coef and ix[-1] == k], dtype=int)
+                      for k in range(np.shape(model.meta.psf_coef0)[1])]  # fmt: skip
+    else:
+        psf_groups = [block_indices(model, [p]) for p in psf_params(model).values()]
     crtan = [t.crtan for t in model.target.images]
     ps = [model.models[f"ps_batch_model_{p}"].model for p in range(model.meta.shapes["P"])]
     groups = {
@@ -140,48 +80,13 @@ def parameter_blocks(model, release_t, release_latest_t):
         "alignment": [block_indices(model, crtan, element=(k,)) for k in range(2)],
         "ps_flux": [block_indices(model, [m.flux.allflux]) for m in ps],
         "ps_center": [[i] for m in ps for i in block_indices(model, [m.center])],
-        "psf": [block_indices(model, [p]) for p in (psf.n, psf.Rd.fwhm, psf.q.e1, psf.q.e2)],
+        "psf": psf_groups,
     }
     unknown = set(release_t) - set(groups)
     if unknown:
         raise ValueError(f"release_t names unknown blocks {sorted(unknown)}; known: {BLOCK_NAMES}")
-    blocks = [Block(name, g, release_t.get(name), release_latest_t.get(name)) for name, g in groups.items()]
+    blocks = [Block(name, g, release_t.get(name)) for name, g in groups.items()]
     return [b for b in blocks if len(b.idx)]
-
-
-
-# Chain restarts
-#####################################################################
-def lagging_chains(loglik, lag_chunks, gap, persist):
-    """
-    The chain restart test: which chains have had a log-likelihood more than
-    `gap` below the top chain's for `persist` consecutive chunks. `loglik`
-    (C,) is the chains' log-likelihood at the end of this chunk and
-    `lag_chunks` (C,) the consecutive chunks each has lagged so far. Returns
-    (lagging (C,) bool, updated lag_chunks); a lagging chain's count is reset
-    (it restarts from the top chain). The top chain never lags.
-    """
-    loglik = np.asarray(loglik, dtype=float)
-    behind = (loglik.max() - loglik) > gap
-    lag_chunks = np.where(behind, np.asarray(lag_chunks) + 1, 0)
-    lagging = lag_chunks >= persist
-    lag_chunks = np.where(lagging, 0, lag_chunks)
-    return lagging, lag_chunks
-
-
-def accept_copy(logp_source, logp_chain, u):
-    """
-    Metropolis test of a chain copy: the lagging chain is proposed the
-    source chain's state and takes it with probability
-    min(1, pi(source) / pi(chain)), the proposal treated as symmetric (the
-    source would be proposed the chain's state in the reverse move).
-    `logp_*` are the full annealed log densities of the two states at the
-    same t, `u` a uniform draw. Returns (accepted, log alpha).
-    """
-    log_alpha = float(logp_source) - float(logp_chain)
-    if not np.isfinite(log_alpha):
-        log_alpha = np.inf if np.isfinite(logp_source) else -np.inf  # a finite state beats a non-finite one
-    return bool(np.log(u) < log_alpha), log_alpha
 
 
 # Prior energy offset
@@ -200,10 +105,10 @@ def calibrate_prior_offset(model, scene_log, rng_key, n_sigmas=64):
     ncsnpp_energy prior (one map, one subtraction per pixel); the
     ncsnpp_encoder prior subtracts it on every level of its pyramid, area
     weighted, so the offset comes off once per level and the total is
-    levels x N x pixel_offset. Passing the per-pixel energy there left a
-    total of (levels - 1) x N x E/N ~ 5e7 in float32 (spacing ~4 nats), the
-    Metropolis test was quantised to noise and the step sizes collapsed.
-    model.meta.prior_offset_multiplicity records it.
+    levels x N x pixel_offset. Passing the per-pixel energy there would
+    leave a total of (levels - 1) x N x E/N ~ 5e7 in float32 (spacing ~4
+    nats), which quantises the Metropolis test to noise and collapses the
+    step sizes. model.meta.prior_offset_multiplicity records it.
     """
     prior = model.meta.host_prior
     sde = sampler_sde(model)
@@ -225,10 +130,9 @@ def calibrate_prior_offset(model, scene_log, rng_key, n_sigmas=64):
         # the "dae" level is ~ (s^2 + sigma^2) / sigma^2, a power law at small
         # sigma: linear interpolation in log-log is nearly exact, whereas linear
         # in the value overshoots between nodes by a few percent of ~600 per
-        # pixel, which showed as a sawtooth of ~1e4 in the logged log prior
-        # with one tooth per node (the last one ending at sigma_min, i.e. at
-        # the hold start). The sign is whatever the prior's energy convention
-        # gives; the magnitude is what follows the power law.
+        # pixel, a sawtooth of ~1e4 in the total log prior with one tooth per
+        # node. The sign is whatever the prior's energy convention gives; the
+        # magnitude is what follows the power law.
         sign = float(np.sign(values[0]))
         log_vals = jnp.asarray(np.log(np.abs(values)), DTYPE)
         model.meta.prior_energy_offset = lambda sigma: sign * jnp.exp(jnp.interp(jnp.log(sigma), log_sig, log_vals))
@@ -240,70 +144,40 @@ def calibrate_prior_offset(model, scene_log, rng_key, n_sigmas=64):
 
 # Residual variance of the denoised scene
 #####################################################################
-def calibrate_tweedie_variance(model, images, x0, scene_idx, sigmas, rng_key, jac=None, scale=1.0, valid=None, n_samples=16, n_steps=128):
+def calibrate_tweedie_variance(model, sigmas, rng_key, n_samples=16, n_steps=128):
     """
-    Measure v(sigma), the residual log-variance of the Tweedie-denoised scene
-    that the likelihood's broadening assumes (hmc.make_broadening_fn), on the
-    prior's own samples: draw `n_samples` scenes x_0 from the prior
-    (probability flow, `n_steps` Heun steps), noise each to x_0 + sigma z and
-    denoise, D = x_t + sigma^2 score(x_t, sigma). Two answers, per sigma:
+    Measure v(sigma), the per-pixel residual variance of the denoised scene,
+    on the prior's own samples: draw `n_samples` scenes x_0 from the prior
+    (probability flow, `n_steps` Heun steps), noise each to x_t = x_0 +
+    sigma z, denoise with Tweedie's formula, D = x_t + sigma^2 score(x_t,
+    sigma), and average (D - x_0)^2 over pixels and samples. That is the
+    variance of a single clean scene pixel (in log I) about its denoised
+    value at noise level sigma.
 
-      "pixel"  mean over pixels and samples of (D - x_0)^2: the variance of a
-               single scene pixel about its denoised value. The trace of the
-               denoiser's Jacobian over the pixel count is this over sigma^2.
-      "data"   the v that makes the broadening right where it is used, in the
-               model images: with F(.) the rendered images (images(x) with the
-               scene replaced) and jj(D) = diag(J J^T) at the denoised scene
-               (jac.jj_diag), expm1(v) = mean over samples of
-               sum_p (F(D) - F(x_0))_p^2 / sum_p jj(D)_p, the sums over the
-               pixels `valid`. Needs `jac`.
+    The tether uses it to centre its tie. The tie is N(x; D(z), r^2), the
+    Gaussian closure of the clean scene given the noisy one, and its width r
+    is larger than the scatter there really is (r^2 > v). x is ln I and the
+    data see I = exp(x): a scene drawn from the tie has mean flux
+    exp(D + r^2 / 2) per pixel where a real scene given z has
+    exp(D + v / 2), so x would be brighter than a scene of z should be and
+    the likelihood, which fixes the flux of x, would push D(z) faint by the
+    difference. Centring the tie on D(z) - (r^2 - v) / 2, with v
+    interpolated to the level's noise scale, makes the two mean fluxes
+    agree.
 
-    The two differ because the denoiser's errors are correlated between
-    neighbouring scene pixels: it removes the pixel-scale noise but not the
-    part of it that looks like a smooth change of brightness, and a PSF
-    footprint adds the errors of the pixels under it coherently. The
-    broadening's jj assumes them independent, so the per-pixel variance
-    understates the scatter of a model pixel by about the number of scene
-    pixels the errors are correlated over.
-
-    Both are made non-decreasing in sigma (running maximum). Returns
-    {"sigma", "pixel", "data" (None without jac), "data_median"}.
+    v is made non-decreasing in sigma (running maximum). Returns
+    {"sigma", "pixel"}: the sigmas given and v at each.
     """
     prior = model.meta.host_prior
-    shift = float(np.log(getattr(model.meta, "prior_scene_factor", 1.0)))  # prior coordinate - scene coordinate
     k_sample, k_noise = jax.random.split(rng_key)
     x_clean = jnp.asarray(prior.sample(k_sample, n=n_samples, n_steps=n_steps), DTYPE)  # (n, 1, H, W), the prior's coordinate
     noise = jax.random.normal(k_noise, x_clean.shape, DTYPE)
-    scene_dev = jnp.asarray(scene_idx)
-    x0 = jnp.asarray(x0, DTYPE)
-    shape = x_clean.shape[-2:]
-
-    def render(scene):  # the model images of the initial state with its scene replaced (prior coordinate in)
-        return np.asarray(images(x0.at[scene_dev].set((scene - shift).ravel())), dtype=np.float64)
-
-    valid = np.ones(0, dtype=bool) if valid is None else np.asarray(valid, dtype=bool).ravel()
-    clean_images = [render(x_clean[i, 0]) for i in range(n_samples)] if jac is not None else None
-    pixel, data, data_med = [], [], []
+    pixel = []
     for sg in np.asarray(sigmas, dtype=np.float64):
         x_t = x_clean + float(sg) * noise
         den = x_t + float(sg) ** 2 * jnp.asarray(prior.score(x_t, float(sg)), DTYPE).reshape(x_t.shape)
         pixel.append(float(jnp.mean((den - x_clean) ** 2)))
-        if jac is None:
-            continue
-        ratio = []
-        for i in range(n_samples):
-            diff = render(den[i, 0]) - clean_images[i]
-            jj = jac.jj_diag(np.exp(2.0 * (np.asarray(den[i, 0], dtype=np.float64) - shift)).reshape(shape), scale)
-            ratio.append(np.sum(diff[valid] ** 2) / np.sum(jj[valid]))
-        data.append(float(np.log1p(np.mean(ratio))))
-        data_med.append(float(np.log1p(np.median(ratio))))
-    mono = lambda v: np.maximum.accumulate(np.asarray(v, dtype=np.float64))  # noqa: E731
-    return {
-        "sigma": np.asarray(sigmas, dtype=np.float64),
-        "pixel": mono(pixel),
-        "data": mono(data) if jac is not None else None,
-        "data_median": np.asarray(data_med) if jac is not None else None,
-    }
+    return {"sigma": np.asarray(sigmas, dtype=np.float64), "pixel": np.maximum.accumulate(np.asarray(pixel, dtype=np.float64))}
 
 
 # Data layout
@@ -375,30 +249,36 @@ def prior_precision(model, weight, mask):
     ln flux; its precision here is 1, the scale of the posterior's exp(ln
     flux) tail below the noise, which caps the mass variance of a faint
     epoch at 1 e-fold^2. Also returns the prior-width variances (1 /
-    precision; for a sky without a prior the data-only guess 1 / sum(weight))
-    used as the reference in the release criterion.
+    precision; for a sky without a prior the data-only guess 1 / sum(weight)):
+    the variance each coordinate has from its prior alone. Returns
+    (precision, prior-width variance, flux mask), one value per coordinate.
     """
     widths = model.meta.prior_widths
     sigma_min = float(sampler_sde(model).sigma_min)
     pix = model.models.pixelated_batch_model.model
-    psf, sky = pix.psf, model.models.sky_batch_model.model
+    sky = model.models.sky_batch_model.model
+    psf = psf_params(model)
     is_template = np.asarray(model.meta.is_template, dtype=bool)
     unmasked_weight = np.sum(np.asarray(weight) * ~np.asarray(mask, dtype=bool), axis=(1, 2))
 
-    # (prior precision, reference variance) per Param; callables take the element index
+    # (prior precision, prior-width variance) per Param; callables take the element index
     scale_w, sky_w = widths.get("scene_scale"), widths.get("sky")
     rules = {
         id(pix.I.logI): (1.0 / sigma_min**2, sigma_min**2),  # the prior at sigma_min is at most this curved
         id(pix.scale): (0.0 if scale_w is None else 1.0 / scale_w**2, 1.0 if scale_w is None else scale_w**2),
-        id(psf.n): (1.0 / widths["psf_n"] ** 2, widths["psf_n"] ** 2),
-        id(psf.Rd.fwhm): (1.0 / widths["psf_fwhm"] ** 2, widths["psf_fwhm"] ** 2),  # log-transformed: relative width
-        id(psf.q.e1): (1.0 / widths["psf_e"] ** 2, widths["psf_e"] ** 2),
-        id(psf.q.e2): (1.0 / widths["psf_e"] ** 2, widths["psf_e"] ** 2),
         id(sky.I0): lambda idx: (
             (0.0, 1.0 / unmasked_weight[idx[0] if idx else 0]) if sky_w is None
             else (1.0 / sky_w[idx[0] if idx else 0] ** 2, sky_w[idx[0] if idx else 0] ** 2)
         ),
     }
+    if model.meta.psf_kind == "basis":
+        basis_w = np.asarray(widths["psf_basis"], dtype=float)  # (K,): one width per mode
+        rules[id(psf["coef"])] = lambda idx: (1.0 / basis_w[idx[-1]] ** 2, basis_w[idx[-1]] ** 2)
+    else:
+        rules[id(psf["n"])] = (1.0 / widths["psf_n"] ** 2, widths["psf_n"] ** 2)
+        rules[id(psf["fwhm"])] = (1.0 / widths["psf_fwhm"] ** 2, widths["psf_fwhm"] ** 2)  # log-transformed: relative width
+        rules[id(psf["e1"])] = (1.0 / widths["psf_e"] ** 2, widths["psf_e"] ** 2)
+        rules[id(psf["e2"])] = (1.0 / widths["psf_e"] ** 2, widths["psf_e"] ** 2)
     for target in model.target.images:
         rules[id(target.crtan)] = (1.0 / widths["wcs"] ** 2, widths["wcs"] ** 2)
     flux_params = set()
@@ -425,72 +305,32 @@ def prior_precision(model, weight, mask):
     return precision, reference, flux
 
 
-def setup_inverse_mass(model, images, x0, scene_idx, blocks, weight, mask, scene_curvature=None, likelihood=True):
+def setup_inverse_mass(model, images, x0, scene_idx, blocks, weight, mask, scene_curvature):
     """
-    inv_mass0: Gauss-Newton estimate of the t = 0 posterior variance per
+    inv_mass0: Gauss-Newton estimate of the posterior variance per
     coordinate, 1 / (diag(J^T W J) + prior precision), evaluated once at the
-    initial state. The scene's curvature is given (`scene_curvature`, one
-    value per scene coordinate: the analytic jacobian.SceneJacobian term),
-    the blocks are probed with their groups. Coordinates with neither
-    likelihood nor prior curvature, and point source fluxes without
-    likelihood curvature (template images, an epoch with no usable pixel:
-    their flat prior alone is improper), are reported and frozen by the caller.
-    Returns (inv_mass0, reference variance, flat mask, curvature, prior precision).
+    initial state x0. The scene's curvature is given (`scene_curvature`, one
+    value per scene coordinate: the analytic jacobian.SceneJacobian term);
+    the blocks are probed with their groups (hmc.make_gauss_newton_fn).
+    Coordinates with neither likelihood nor prior curvature, and
+    point source fluxes without likelihood curvature (template images, an
+    epoch with no usable pixel: their flat prior alone is improper), are
+    marked flat, given unit inverse mass, and frozen by the caller.
+    Returns (inv_mass0, prior-width variance, flat mask, likelihood
+    curvature, prior precision), each one value per coordinate.
     """
     groups = [g for b in blocks for g in b.groups]
     idx = np.concatenate(groups)
     curvature = np.zeros(x0.shape[0])
-    if likelihood:  # no likelihood, no likelihood curvature (and no inf * 0 from an overflowing start)
-        _, w = flat_data_weight(model)  # weights in exactly the order log_likelihood / images flatten the data
-        gauss_newton = make_gauss_newton_fn(images, groups)
-        curvature[idx] = np.nan_to_num(np.asarray(gauss_newton(x0, jnp.asarray(w, DTYPE)), dtype=np.float64))
-        if scene_curvature is not None:
-            curvature[scene_idx] = np.nan_to_num(np.asarray(scene_curvature, dtype=np.float64))
+    _, w = flat_data_weight(model)  # weights in exactly the order log_likelihood / images flatten the data
+    gauss_newton = make_gauss_newton_fn(images, groups)
+    curvature[idx] = np.nan_to_num(np.asarray(gauss_newton(x0, jnp.asarray(w, DTYPE)), dtype=np.float64))
+    curvature[scene_idx] = np.nan_to_num(np.asarray(scene_curvature, dtype=np.float64))
     precision, reference, flux = prior_precision(model, weight, mask)
     total = np.maximum(curvature, 0.0) + precision
     flat = (total <= 0) | (flux & (curvature <= 0))
     inv_mass0 = np.where(flat, 1.0, 1.0 / np.where(flat, 1.0, total))
     return inv_mass0, reference, flat, curvature, precision
-
-
-# Initial step size
-#####################################################################
-def find_initial_step_size(runner_1step, rng, positions, inv_mass0, t, jj, t_release, scene_mask, as_dev,
-                           initial_step_size=0.1, tune_nuis=False, max_rounds=30):
-    """
-    Stan-style search: double (halve) the step size while single HMC steps
-    are accepted with probability above (below) 0.5, stop at the first
-    crossing. Per chain. With tune_nuis the non-scene sub-step's step size
-    is searched at the same time from its own acceptance. Returns
-    (rng, step_size, step_size_nuis, first_trace), the last the runner's
-    trace of the first trial step from the starting point (the caller's
-    start diagnostic).
-    """
-    num_chains = positions.shape[0]
-    keys = ("accept_prob", "accept_prob_nuis") if tune_nuis else ("accept_prob",)
-    step = {k: np.full(num_chains, initial_step_size) for k in keys}
-    direction = {k: np.zeros(num_chains) for k in keys}
-    done = {k: np.zeros(num_chains, dtype=bool) for k in keys}
-    ts = as_dev(np.array([t]))
-    nuis = lambda: step.get("accept_prob_nuis", step["accept_prob"])  # noqa: E731
-    first_trace = None
-    for _ in range(max_rounds):
-        rng, key = jax.random.split(rng)
-        _, ctrace = runner_1step(
-            jax.random.split(key, num_chains), positions, as_dev(step["accept_prob"]), as_dev(nuis()), as_dev(inv_mass0),
-            ts, ts, jj, as_dev(t_release), as_dev(scene_mask),
-        )  # fmt: skip
-        if first_trace is None:
-            first_trace = ctrace
-        for k in keys:
-            acc = np.asarray(ctrace[k])[:, 0]
-            new_direction = np.where(acc > 0.5, 1.0, -1.0)
-            done[k] |= (direction[k] != 0) & (new_direction != direction[k])
-            direction[k] = np.where(done[k], direction[k], new_direction)
-            step[k] = np.where(done[k], step[k], step[k] * np.where(direction[k] > 0, 2.0, 0.5))
-        if all(np.all(d) for d in done.values()):
-            break
-    return rng, step["accept_prob"], nuis(), first_trace
 
 
 # Disk output helpers
@@ -514,7 +354,7 @@ def save_chain_states(model, positions, group1, path):
     else:
         if "compression" in inspect.signature(model.save_state).parameters:
             # uncompressed appends: the file is written every save_every steps
-            # and gzip saved little on float32 samples (caskade > 1.1.5)
+            # and gzip gains little on float32 samples (an option of caskade > 1.1.5)
             model.save_state(str(path), appendable=True, compression=None)
         else:
             model.save_state(str(path), appendable=True)

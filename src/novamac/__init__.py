@@ -2,7 +2,8 @@
 novamac: Bayesian transient scene modelling. `Novamac` takes one band's
 cutouts, calibrations and a trained host-galaxy diffusion prior, samples the
 posterior over the static scene, the transient light curve and the nuisance
-parameters with an annealed HMC, and plots and diagnoses the result.
+parameters (the annealed tether of tether.py, then plain HMC on the
+posterior), and plots and diagnoses the result.
 
 Importing the package pins the caskade backend to jax and jax to float32
 with full-precision matmuls (see _backend.py); import novamac before
@@ -15,9 +16,18 @@ from .build_prior import build_prior
 from .build_posterior import build_posterior
 from .utils import get_fluxes, log, enable_console_logging
 from . import host_prior
-from . import init_scene, hmc, products, plots, diagnostics
+from . import init_scene, hmc, tether, products, plots, diagnostics
 from .inference import Novamac
-from .psf import fit_moffat_psf, fit_moffat_psfs, moffat_to_shape, shape_to_moffat
+from .psf import (
+    basis_psf_images,
+    fine_psf_images,
+    fit_moffat_psf,
+    fit_moffat_psfs,
+    load_psf_basis,
+    moffat_to_shape,
+    project_psf,
+    shape_to_moffat,
+)
 
 _backend.configure()  # after AstroPhot (which turns x64 on at import)
 
@@ -27,6 +37,10 @@ __all__ = (
     "fit_moffat_psfs",
     "moffat_to_shape",
     "shape_to_moffat",
+    "load_psf_basis",
+    "project_psf",
+    "basis_psf_images",
+    "fine_psf_images",
     "build_likelihood",
     "build_prior",
     "build_posterior",
@@ -34,6 +48,7 @@ __all__ = (
     "host_prior",
     "init_scene",
     "hmc",
+    "tether",
     "products",
     "plots",
     "diagnostics",

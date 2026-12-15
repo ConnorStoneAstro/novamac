@@ -2,11 +2,28 @@
 
 Bayesian transient scene modelling: given cutouts of a transient's host
 across epochs, a trained diffusion prior on host-galaxy scenes and the usual
-calibrations (WCS, PSF, zero point), `novamac` samples the joint posterior
-over the static scene, the transient's light curve and the nuisance
-parameters (image alignment, PSF shape, sky levels, source position, the
-scene's overall scale) with an annealed Hamiltonian Monte Carlo that runs the
-prior's reverse diffusion and the likelihood together.
+calibrations (WCS, PSF, zero point, sky estimate, variance), `novamac`
+samples the joint posterior over the static scene, the transient's light
+curve and the nuisance parameters (image alignment, PSF shape, sky levels,
+source position).
+
+## Install
+
+```bash
+pip install -e .            # from a git checkout (the version comes from the git tags)
+pip install -e ".[test]"    # with pytest
+```
+
+Python 3.12 or later. The dependencies (`jax`, `equinox`, `astrophot`,
+`caskade`, `astropy`, `h5py`, `numpy`, `matplotlib`) are installed with the
+package; for a GPU install the matching `jax[cuda]` build first. The host
+prior is not part of the package: it is a checkpoint directory
+(`config.json` and the weights) read by `novamac.host_prior.load_prior`.
+
+Import `novamac` before anything that imports `caskade` or `astrophot`: the
+package pins caskade's backend to jax and jax to float32 with full-precision
+matmuls (`_backend.py`). The GPU runs so far were made with
+`XLA_FLAGS=--xla_gpu_ftz=true` (denormals flushed to zero).
 
 ## Use
 
@@ -14,17 +31,27 @@ prior's reverse diffusion and the likelihood together.
 from novamac import Novamac
 
 nm = Novamac(
-    data=data, weight=weight, mask=mask, is_template=is_template,       # (N, H, W), (N,)
+    data=data, variance=variance, mask=mask, is_template=is_template,   # (N, H, W), (N,)
     crpix=crpix, crtan=crtan, crval=crval, CD=CD,                        # WCS per image
     psf_n=psf_n, psf_Rd=psf_Rd, psf_q=psf_q, psf_PA=psf_PA,              # Moffat PSF per image
     zeropoint=27.5, ps_center=[[x, y]],                                  # units; transient position (arcsec)
+    sky=sky, sky_err=sky_err,                                            # the pipeline's sky estimate and its error
     prior="path/to/host_prior/final",                                    # checkpoint directory
     out_dir="fits/01234567", name="01234567_g",
-    num_chains=4, anneal_steps=4096,                                     # any sampler setting
 )
 nm.sample()      # writes chain files, trace, Tweedie estimates, timings to out_dir
 nm.plot_all()    # every diagnostic figure, from the products on disk
 ```
+
+The data should hold the sky (not sky-subtracted), with `sky` the pipeline's
+sky estimate per image and `sky_err` its uncertainty: the sky is part of the
+model, and the likelihood takes each pixel's variance from the model image
+(read noise and dark current plus the photon noise of everything in the
+pixel) rather than from the variance plane, which is built from the noisy
+pixel values and biases a fit that uses it as fixed weights. The two numbers
+of that noise model per image are fitted from the variance plane, or given
+(`noise_floor`, `noise_gain`). `variance_model="plane"` uses the plane as
+it is.
 
 PSF calibrations usually come as images rather than Moffat parameters:
 `fit_moffat_psfs(psf_images)` fits AstroPhot's elliptical Moffat PSF model
@@ -32,49 +59,116 @@ to each (`novamac.psf`) and returns the four parameter arrays, or pass
 `psf_images=` to `Novamac` directly. Rd is in pixels of the data, as
 AstroPhot's PSF models have it.
 
+The Moffat is one of two PSF representations. The other is a basis PSF,
+for an instrument with a library of PSF models to build a basis from (a
+mean image and a few modes, e.g. the leading principal components of
+Rubin's Piff models): pass `psf_basis=` with `psf_images=`, the pipeline's
+PSF model at the transient for each epoch on the data's pixel grid. Each
+image is projected onto the basis and the PSF of an epoch is
+`mean + sum_k c_k mode_k`, with the coefficients sampled under a Gaussian
+prior centred on the projection (`prior_widths["psf_basis"]`, one width or
+one per mode, which has no default). The images are effective PSFs (the
+pixel's response included); `novamac.psf` describes how they are converted
+for a render that works finer than the data. `psf_upsample` and
+`ps_upsample` must be odd with a basis PSF.
+
 Everything the inference needs is given at construction; reading a
 particular survey's data and preparing it (cutting cutouts, calibrations,
 units) stays outside the package. Optional inputs are estimated from the data
 when not given: the initial scene (a WCS-based drizzled stack of the template
 epochs, `novamac.init_scene`), the per-image sky (border median) and the
-initial point-source fluxes (aperture photometry of the data minus the
-initial scene). Each image's alignment then takes a bounded, fixed number
-of gradient steps against that scene (`novamac.align`; the alignment
-prior stays centred on the input WCS, so this only moves the start) and
-the scene is stacked again. Every sampler setting is a documented class attribute of
-`Novamac` (`Novamac.setting_names()`); pass any as a keyword to override per
-instance, or set it on the class for every instance.
+initial point-source fluxes (difference photometry against that stack).
 
-Diagnostics for use at scale: `nm.describe_init()` (where the initial scene
-sits relative to the prior) and `nm.diagnose_stall()` (post-mortem of a
-stalled chain). Test modes: `likelihood=False` samples the prior alone,
-`freeze_non_scene=True` keeps every non-scene block frozen.
+The scene grid is the prior's training grid. If the prior's `config.json`
+does not give its pixel scale, pass `prior_pixel_scale=` (arcsec per training
+pixel); the default assumes 0.2.
 
-`novamac.testing` makes a random (untrained) prior checkpoint and
-model-consistent synthetic cutouts, enough to run the whole pipeline without
-data.
+Every sampler setting is a documented class attribute of `Novamac`
+(`Novamac.setting_names()`); pass any as a keyword to override per instance,
+or set it on the class for every instance. Two defaults are tied to the
+prior's noise range and should be checked for a new prior: `tether_rho_end`
+(the bottom of the ladder, which must not be below the prior's smallest
+noise level) and `release_t["psf"]` (the diffusion time at which the PSF is
+released).
+
+## An example
+
+A mock with a known answer: a host galaxy drawn from the host prior, a
+transient on it, and 15 epochs of 27 x 27 pixel cutouts at 0.2 arcsec per
+pixel in g, nine of them templates from before the transient. Every epoch
+has its own pointing, rotation, seeing, sky level and noise, and the PSF
+and WCS given to the fit carry calibration errors.
+
+![Cutouts and PSFs of six epochs of the mock](docs/figures/mock_060_inputs.png)
+
+*The inputs, for six of the 15 epochs. Top: the cutouts, with the sky
+subtracted for display; the ticks point at the transient. Bottom: the PSF
+of each epoch, given to this run as Moffat parameters. The other inputs
+are a WCS, a variance plane and a sky estimate per epoch, and the
+transient's position.*
+
+`nm.sample()` ran 16 chains, about 12 minutes of sampling on one GPU (an
+NVIDIA A100), and kept 80 draws of the posterior.
+
+![Posterior scene, residuals and light curve of the mock](docs/figures/mock_060_outputs.png)
+
+*The outputs. Left: the true scene, the mean of the 80 draws and two of
+the draws, as ln of the surface brightness on the scene grid (128 x 128,
+three scene pixels per data pixel); the dotted circle is the area every
+cutout covers. The draws differ where the data do not decide: the fine
+structure, and everything outside the circle. Top right: the posterior sd
+of the scene, and the residuals of all data pixels in units of the noise
+against a unit normal. Bottom right: the transient's flux at its six
+epochs against the true light curve.*
+
+## The sampler
+
+Two phases (`tether.py` explains the method, `inference.py` the loop):
+
+1. **Tether.** Each chain keeps two copies of the scene, a clean one the
+   likelihood sees and one at the prior's noise level, tied through the
+   prior's denoiser, and goes down a ladder of noise levels at its own
+   pace: it leaves a level when its log likelihood has stopped rising.
+2. **Hold.** Plain HMC on the posterior. The step sizes adapt for the first
+   part and are then fixed; the states saved after that are the posterior
+   draws.
+
+`nm.describe_init()` reports where the initial scene sits relative to the
+prior and `nm.diagnose_stall()` examines a chain whose acceptance has
+collapsed. `old_experiments.md` lists the alternatives that were tried on
+the way to this design and why they were dropped.
+
+`novamac.testing` makes a random (untrained) prior checkpoint,
+model-consistent synthetic cutouts and a small PSF basis, enough to run the
+whole pipeline without data.
 
 ## Layout
 
 | module | role |
 |---|---|
 | `inference.py` | the `Novamac` class: inputs, settings, model construction, the sampling loop, and the entry points to plots and diagnostics |
-| `hmc.py` | the sampler: annealed target (Tweedie-denoised likelihood, mean correction), chain-vmapped predictor-corrector chunks with frozen-coordinate masks and the non-scene sub-step, Hutchinson Jacobian diagonal, Gauss-Newton curvature, the exact linear Gibbs refresh. The module docstring explains the method. |
-| `sampler.py` | schedule, parameter blocks and release rules, prior energy offset, mass matrix, step size search, chain-file writers |
-| `init_scene.py` | the initial estimates from the data: drizzle stack, soft threshold, the prior's flux transform, border sky, aperture fluxes; the AstroPhot array convention |
+| `tether.py` | the tether's kernels: the joint move of the two scenes, the non-scene move, the lowering of the noise level, the ladder |
+| `pace.py` | the rules by which a chain decides to leave a level |
+| `hmc.py` | model wrappers, the hold's HMC kernel, the exact refresh of the sky levels and fluxes, step size adaptation |
+| `sampler.py` | parameter blocks and their release, prior energy offset, mass matrix, chain-file writers |
+| `ddsum.py` | double-float sums in float32, so the acceptance test of an HMC transition does not depend on how the log density's terms are added up |
+| `jacobian.py` | the analytic curvature and Jacobian diagonal of the scene that the masses and the softened likelihood use |
+| `psf.py` | the two PSF representations: Moffat parameters from PSF images; the basis PSF (loading a basis, projecting PSF images onto it, the fine images of the render) |
+| `init_scene.py` | the initial estimates from the data: drizzle stack, soft threshold, the prior's flux transform, border sky, initial fluxes; the AstroPhot array convention |
+| `align.py` | resampling of a scene onto an image's pixel grid through its WCS, for the initial estimates |
 | `products.py` | the files a run writes and their readers |
 | `plots.py`, `diagnostics.py` | figures and post-mortems from the products |
-| `build_likelihood.py`, `build_prior.py` | the AstroPhot model and its priors (the host prior from `host_prior`, Gaussian priors on the rest) |
+| `build_likelihood.py`, `build_prior.py`, `build_posterior.py` | the AstroPhot model, its priors (the host prior from `host_prior`, Gaussian priors on the rest) and the log posterior density with its gradient |
 | `host_prior/` | the vendored host-galaxy diffusion prior loader (`load_prior`, `Prior`) |
-| `testing.py` | synthetic prior and cutouts |
+| `testing.py` | synthetic prior, cutouts and PSF basis |
+| `utils.py` | logging, timers, JSON output, the fit of the noise model to a variance plane |
 | `_backend.py` | pins caskade to jax and jax to float32 with full-precision matmuls; imported first |
 
 ## Tests
 
 ```bash
 pip install -e ".[test]"
-pytest            # unit tests and one short end-to-end run (a few minutes on a CPU)
-pytest -m slow    # the prior-only and frozen end-to-end runs as well
+pytest            # unit tests and short end-to-end runs on a CPU
 ```
 
-CI (`.github/workflows/tests.yml`) runs the default set on a CPU.
+CI (`.github/workflows/tests.yml`) runs them on a CPU.

@@ -1,11 +1,11 @@
-"""Moffat parameters from PSF images, and Novamac taking PSF images directly."""
+"""Moffat parameters from PSF images, Novamac taking PSF images directly, and the basis PSF."""
 
 import astrophot as ap
 import numpy as np
 import pytest
 
 from novamac import Novamac, fit_moffat_psf, fit_moffat_psfs
-from novamac.testing import make_synthetic_inputs
+from novamac.testing import make_psf_basis, make_synthetic_inputs
 
 
 def render_moffat(n, Rd, q, PA, size=31, upsample=1):
@@ -153,3 +153,130 @@ def test_ps_upsample_places_the_point_source_more_accurately():
     assert error[1] > 0.01  # at the data resolution the peak is visibly flattened
     assert error[5] < 0.3 * error[1] and error[15] < 0.3 * error[5]
     assert error[15] < 4e-3
+
+
+def fourier_shift(image, dx, dy, pad=8):
+    """The image interpolated (band limited) for a source moved by (dx, dy) pixels."""
+    g = np.pad(image, pad)
+    fy, fx = np.fft.fftfreq(g.shape[0])[:, None], np.fft.fftfreq(g.shape[1])[None, :]
+    return np.fft.ifft2(np.fft.fft2(g) * np.exp(-2j * np.pi * (fy * dy + fx * dx))).real[pad:-pad, pad:-pad]
+
+
+def test_fine_psf_images_sum_back_to_the_given_image():
+    """The fine images AstroPhot renders with: summing upsample x upsample
+    fine pixels returns the effective PSF it was made from (the mean and
+    every mode: the conversion is linear), also for a source a fine pixel off
+    the pixel centre, through AstroPhot's own convolution and binning. Plain
+    interpolation to the fine grid, summed the same way, is a pixel broader."""
+    import jax.numpy as jnp
+    from astrophot.models import func
+    from novamac import basis_psf_images, fine_psf_images
+
+    basis = make_psf_basis(size=15, fwhm=4.0)
+    stack = np.concatenate([basis["mean"][None], basis["modes"]])
+    n = stack.shape[-1]
+    assert np.array_equal(fine_psf_images(stack, 1), stack)
+    for bad in (2, 0):
+        with pytest.raises(ValueError, match="odd"):
+            fine_psf_images(stack, bad)
+    for u in (3, 5):
+        fine = fine_psf_images(stack, u)
+        assert fine.shape == (len(stack), n * u, n * u)
+        assert np.abs(fine.reshape(len(stack), n, u, n, u).sum(axis=(2, 4)) - stack).max() < 1e-12
+    # the scene's path: one lit fine pixel, convolved with the fine PSF and summed into data pixels
+    u, size = 3, 21
+    psf = basis_psf_images(basis, [0.02, -0.01, 0.015])
+    fine = fine_psf_images(psf, u)
+    pad, lo = fine.shape[0] // 2, (size - n) // 2
+    inner = (slice(lo + 2, lo + n - 2), slice(lo + 2, lo + n - 2))  # the stamp's edge moves with the source
+    for ox, oy in ((0, 0), (1, 0), (-1, 1)):
+        lit = np.zeros((size * u + 2 * pad, size * u + 2 * pad))
+        lit[pad + (size * u) // 2 + oy, pad + (size * u) // 2 + ox] = 1.0
+        z = func.convolve(jnp.asarray(lit), jnp.asarray(fine))
+        z = np.asarray(func.downsample(z[pad : z.shape[0] - pad, pad : z.shape[1] - pad], u), dtype=float)
+        expected = np.zeros((size, size))
+        expected[lo : lo + n, lo : lo + n] = fourier_shift(psf, ox / u, oy / u)
+        assert np.abs(z - expected)[inner].max() < 1e-5 * psf.max()
+    plain = np.stack([[fourier_shift(psf, -(a - 1) / u, -(b - 1) / u) for a in range(u)] for b in range(u)])  # (b, a, n, n)
+    plain = plain.transpose(2, 0, 3, 1).reshape(n * u, n * u) / u**2
+    assert np.abs(plain.reshape(n, u, n, u).sum(axis=(1, 3)) - psf).max() > 5e-3 * psf.max()
+
+
+def test_psf_basis_loading_and_projection(tmp_path):
+    from novamac import basis_psf_images, load_psf_basis, project_psf
+
+    made = make_psf_basis()
+    np.savez(tmp_path / "basis.npz", mean=3.0 * made["mean"], modes=made["modes"], other=np.zeros(2))
+    basis = load_psf_basis(tmp_path / "basis.npz")
+    assert set(basis) == {"mean", "modes"} and basis["mean"].sum() == pytest.approx(1.0) and basis["modes"].shape == (3, 9, 9)
+    assert load_psf_basis(made, n_modes=2)["modes"].shape == (2, 9, 9)
+    with pytest.raises(ValueError, match="orthonormal"):
+        load_psf_basis({"mean": made["mean"], "modes": 2.0 * made["modes"]})
+    with pytest.raises(ValueError, match="zero sum"):
+        load_psf_basis({"mean": made["mean"], "modes": (made["mean"] / np.sqrt(np.sum(made["mean"] ** 2)))[None]})
+    coef = np.array([[0.02, -0.01, 0.005], [0.0, 0.0, 0.0]])
+    images = basis_psf_images(basis, coef)
+    assert images.shape == (2, 9, 9) and np.allclose(images.sum(axis=(1, 2)), 1.0)
+    assert np.allclose(project_psf(7.0 * images, basis), coef, atol=1e-12)  # any normalisation
+    assert np.allclose(project_psf([np.pad(im, 2) for im in images], basis), coef, atol=1e-12)  # a larger stamp is cropped
+
+
+def test_basis_psf_in_the_model(prior_dir, tmp_path):
+    """Novamac with psf_basis: the supplied PSF images are projected onto
+    the basis, the model's PSF is the basis PSF with those coefficients
+    (sampled, one group per mode), the render returns the effective PSF, the
+    prior is the Gaussian about the projection with one width per mode, and
+    the masses read those widths."""
+    import caskade as ck
+    import jax
+    import jax.numpy as jnp
+    from conftest import FAST_SETTINGS
+    from novamac import basis_psf_images, build_likelihood
+    from novamac._backend import DTYPE
+    from novamac.hmc import flat_index, make_log_parts
+    from novamac.sampler import parameter_blocks
+
+    basis = make_psf_basis()
+    inputs, truth = make_synthetic_inputs(n_template=2, n_sn=2, psf_basis=basis)  # four epochs: each setup Moffat fit takes seconds
+    N, K = truth["psf_coef"].shape
+    widths = np.array([0.02, 0.01, 0.005])
+    settings = dict(FAST_SETTINGS, prior_widths={"wcs": None, "psf_basis": widths})
+    with pytest.raises(ValueError, match="psf_basis"):
+        Novamac(prior=prior_dir, out_dir=tmp_path / "none", **FAST_SETTINGS, **inputs)  # no width given
+    nm = Novamac(prior=prior_dir, out_dir=tmp_path / "out", name="syn_basis", **settings, **inputs)
+    assert nm.psf_shape == (9, 9) and np.allclose(nm.psf_coef, truth["psf_coef"], atol=1e-10)
+    assert nm.psf_n.shape == (N,) and np.all(nm.psf_Rd > 0)  # the Moffat of the setup
+    model = nm.build_model()
+    assert model.meta.psf_kind == "basis"
+    coef = model.models.pixelated_batch_model.model.psf.weights.coef
+    index = [(i, tuple(ix)) for i, (p, ix) in enumerate(flat_index(model)) if p is coef]
+    assert [ix for _, ix in index] == [(n, k) for n in range(N) for k in range(K)]
+    psf_block = {b.name: b for b in parameter_blocks(model, nm.release_t)}["psf"]
+    assert len(psf_block.groups) == K and all(len(g) == N for g in psf_block.groups)
+    assert sorted(np.concatenate(psf_block.groups)) == [i for i, _ in index]
+
+    with ck.ValidContext(model):
+        x0, group1 = model.get_values()
+    x, group1 = jnp.asarray(x0, DTYPE), jnp.asarray(group1, DTYPE)
+    log_lik, log_prior = make_log_parts(model, group1)[:2]
+    assert np.all(np.isfinite(np.asarray(jax.grad(log_lik)(x, jnp.zeros(())))))
+    lp0 = float(log_prior(x, 0.0))
+    for (i, (n, k)), step in zip(index[:: N + 1], (0.01, -0.004, 0.002)):
+        assert float(log_prior(x.at[i].add(step), 0.0)) - lp0 == pytest.approx(-0.5 * (step / widths[k]) ** 2, rel=2e-2, abs=2e-2)
+
+    # the render: a point source on a pixel centre is the effective PSF of each image (finer for the point source: closer)
+    size, c = 21, 10.0
+
+    def render(ps_upsample):
+        m = build_likelihood(
+            band="g", psf_upsample=3, ps_upsample=ps_upsample, Hp=9, Wp=9, pix_scale=1.0, data=np.zeros((N, size, size)),
+            weight=np.ones((N, size, size)), mask=np.zeros((N, size, size), bool), is_template=np.zeros(N, bool),
+            crpix=np.full((N, 2), c), crtan=np.zeros((N, 2)), crval=np.zeros(2), CD=np.stack([np.eye(2)] * N),
+            psf_n=None, psf_Rd=None, psf_q=None, psf_PA=None, psf_basis=basis, psf_coef=truth["psf_coef"],
+            ps_center0=np.zeros((1, 2)), ps_flux0=np.full((1, N), 1e3), sky_I0=np.zeros(N), pix_init=np.full((16, 16), 1e-12), var=None, zp=22.5,
+        )  # fmt: skip
+        return np.asarray(m().flatten("data")).reshape(N, size, size)[:, 6:15, 6:15] / 1e3
+
+    native = basis_psf_images(basis, truth["psf_coef"])
+    error = {up: np.abs(render(up) - native).max() / native.max() for up in (None, 9)}
+    assert error[None] < 0.03 and error[9] < 0.3 * error[None] and error[9] < 4e-3

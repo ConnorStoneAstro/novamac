@@ -1,10 +1,12 @@
 """
-Moffat PSF parameters from PSF images.
+The two PSF representations of novamac's forward model, and the helpers
+that turn PSF images into their parameters.
 
-novamac's forward model uses AstroPhot's elliptical Moffat PSF (n, Rd, q,
-PA per image), while most pipelines hand out PSF images. These helpers fit
-that model to an image with AstroPhot's own PSF model and Levenberg-Marquardt
-fitter, so the parameters mean exactly what the forward model takes:
+Moffat (the default; a good start for any instrument). AstroPhot's
+elliptical Moffat PSF (n, Rd, q, PA per image), while most pipelines hand
+out PSF images. fit_moffat_psf fits that model to an image with AstroPhot's
+own PSF model and Levenberg-Marquardt fitter, so the parameters mean exactly
+what the forward model takes:
 
     I(R) = I0 / (1 + (R / Rd)^2)^n   on an ellipse of axis ratio q at angle PA
 
@@ -16,6 +18,28 @@ stays in the target image's pixels), PA in radians.
     params = fit_moffat_psf(psf_image)                 # dict n, Rd, q, PA (+ the fit)
     psf = fit_moffat_psfs(psf_images)                  # arrays psf_n, psf_Rd, psf_q, psf_PA for Novamac
     nm = Novamac(..., **psf)                           # or Novamac(..., psf_images=psf_images)
+
+Basis (for an instrument with a library of PSF models, e.g. Rubin's Piff
+models). The PSF of an image is a mean image plus a few basis images,
+
+    PSF = mean + sum_k c_k B_k
+
+all on the data's pixel grid and all effective PSFs: the value at a pixel
+is the fraction of a star's flux that pixel collects, the pixel's response
+included, which is what a pipeline's PSF model gives. The supplied PSF image
+of each epoch is projected onto the basis (project_psf); the coefficients
+c_k are what novamac samples, under a Gaussian prior centred on that
+projection. The mean has unit sum and the B_k zero sum, so the coefficients
+cannot change the flux.
+
+    basis = load_psf_basis("psf_basis.npz", n_modes=8)  # {"mean": (n, n), "modes": (K, n, n)}
+    nm = Novamac(..., psf_images=psf_images, psf_basis=basis, prior_widths={"psf_basis": widths})
+
+AstroPhot renders on a grid `upsample` times finer than the data and sums
+the fine pixels into data pixels, which is a pixel integration; an effective
+PSF has that integration in it already. fine_psf_images makes the fine
+images for that render with the summing divided out, so the render returns
+the effective PSF on the data pixels.
 """
 
 import astrophot as ap
@@ -124,3 +148,129 @@ def fit_moffat_psfs(psf_images, upsample=1, variance=None, ellipse=True, init=No
         log(f"PSF {i}: n {fit['n']:.3f}, Rd {fit['Rd']:.3f} px, q {fit['q']:.3f}, PA {fit['PA']:.3f} rad "
             f"(FWHM {fit['fwhm']:.2f} px, chi2 {fit['chi2']:.3g}; {fit['message']})")
     return {k: np.array(v) for k, v in out.items()}
+
+
+def fine_psf_images(images, upsample, pad=8):
+    """
+    Effective PSF images on the data's pixel grid, as the images `upsample`
+    times finer that AstroPhot renders with.
+
+    images    (..., n, n) effective PSFs sampled at the data pixels (pixel
+              response included), n odd, the PSF centred on the middle pixel
+    upsample  odd integer (AstroPhot's PSF images have odd sizes)
+    pad       zero pixels added around each image for the Fourier transform
+    Returns (..., n * upsample, n * upsample), each with the sum of its input.
+
+    AstroPhot's render ends by summing upsample x upsample fine pixels into
+    each data pixel. The result here is the band-limited (Fourier)
+    interpolation of the image to the fine grid with that sum divided out:
+    in Fourier space the sum multiplies by sin(pi u f) / sin(pi f) per axis
+    (u = upsample, f in cycles per fine pixel), which has no zero below one
+    cycle per data pixel, while the image holds nothing above half a cycle;
+    the division there is by more than 2 / pi of its value at f = 0, so it
+    is well conditioned. Summing the fine pixels of the result returns the
+    given image exactly, and for a source a whole number of fine pixels off
+    a pixel centre the given image interpolated to that position. Linear in
+    the image, so a basis is converted image by image. Without the division (plain interpolation,
+    then the sum) the PSF comes out one pixel-response broader: 1/12 pixel^2
+    more second moment per axis, about 1% in size at 5 pixels FWHM.
+    """
+    images = np.asarray(images, dtype=float)
+    u = int(upsample)
+    ny, nx = images.shape[-2:]
+    if u < 1 or u % 2 != 1:
+        raise ValueError(f"upsample must be a positive odd integer, got {upsample}")
+    if ny % 2 != 1 or nx % 2 != 1:
+        raise ValueError(f"PSF images must have odd sizes, got {(ny, nx)}")
+    if u == 1:
+        return images.copy()
+    pad = int(pad)
+    width = [(0, 0)] * (images.ndim - 2) + [(pad, pad), (pad, pad)]
+    spectrum = np.fft.fft2(np.pad(images, width))
+    my, mx = ny + 2 * pad, nx + 2 * pad  # odd: no Nyquist frequency to split
+
+    def axis(m):
+        k = np.rint(np.fft.fftfreq(m) * m).astype(int)  # the image's frequencies, cycles per padded image
+        with np.errstate(divide="ignore", invalid="ignore"):
+            summed = np.where(k == 0, float(u), np.sin(np.pi * k / m) / np.sin(np.pi * k / (m * u)))
+        return k % (m * u), summed  # where each frequency sits in the fine transform, and what the sum multiplies it by
+
+    iy, sy = axis(my)
+    ix, sx = axis(mx)
+    fine = np.zeros(images.shape[:-2] + (my * u, mx * u), dtype=complex)
+    fine[..., iy[:, None], ix[None, :]] = spectrum * u**2 / (sy[:, None] * sx[None, :])
+    # the transform puts data pixel j at fine pixel u j; its u fine pixels are centred (u - 1) / 2 further on
+    fine = np.roll(np.fft.ifft2(fine).real, ((u - 1) // 2, (u - 1) // 2), axis=(-2, -1))
+    return fine[..., pad * u : (pad + ny) * u, pad * u : (pad + nx) * u]
+
+
+def load_psf_basis(basis, n_modes=None):
+    """
+    A PSF basis as novamac takes it: {"mean": (n, n), "modes": (K, n, n)},
+    from a dict with those keys or the path of an npz file holding them
+    (any other entries are dropped). n_modes keeps the leading modes only.
+    The mean is normalised to unit sum. The modes must have zero sum, so
+    that a coefficient cannot change the PSF's flux, and be orthonormal as
+    images (sum(B_j B_k) = 1 if j = k else 0), which makes the projection of
+    a PSF image a plain inner product (project_psf). A principal component
+    analysis of unit-sum PSF images gives both.
+    """
+    if not isinstance(basis, dict):
+        with np.load(basis, allow_pickle=False) as z:
+            basis = {k: z[k] for k in ("mean", "modes")}
+    mean, modes = np.asarray(basis["mean"], dtype=float), np.asarray(basis["modes"], dtype=float)
+    if mean.ndim != 2 or modes.ndim != 3 or modes.shape[1:] != mean.shape:
+        raise ValueError(f"a PSF basis needs mean (n, n) and modes (K, n, n), got {mean.shape} and {modes.shape}")
+    if mean.shape[0] % 2 != 1 or mean.shape[1] % 2 != 1:
+        raise ValueError(f"PSF basis images must have odd sizes, got {mean.shape}")
+    if n_modes is not None:
+        if not 0 <= int(n_modes) <= len(modes):
+            raise ValueError(f"n_modes must be between 0 and the basis's {len(modes)} modes, got {n_modes}")
+        modes = modes[: int(n_modes)]
+    if len(modes):
+        if np.abs(np.einsum("jyx,kyx->jk", modes, modes) - np.eye(len(modes))).max() > 1e-6:
+            raise ValueError("the modes of a PSF basis must be orthonormal as images")
+        if np.abs(modes.sum(axis=(1, 2))).max() > 1e-6:
+            raise ValueError("the modes of a PSF basis must have zero sum")
+    return {"mean": mean / mean.sum(), "modes": modes}
+
+
+def project_psf(images, basis):
+    """
+    The coefficients of PSF images in a basis: c_k = sum((image - mean) B_k)
+    with the image normalised to unit sum, (N, K) for images (N, h, w) (or a
+    list of 2D images). An image of another size than the basis is cropped
+    or zero padded about its centre pixel (odd sizes). The images must be
+    effective PSFs on the data's pixel grid, centred on the middle pixel, as
+    the basis is.
+    """
+    mean, modes = basis["mean"], basis["modes"]
+    ny, nx = mean.shape
+    coef = np.zeros((len(images), len(modes)))
+    for i, img in enumerate(images):
+        img = np.asarray(img, dtype=float)
+        if img.ndim != 2 or img.shape[0] % 2 != 1 or img.shape[1] % 2 != 1:
+            raise ValueError(f"PSF image {i} must be 2D with odd sizes, got shape {img.shape}")
+        if not np.all(np.isfinite(img)):
+            raise ValueError(f"PSF image {i} has non-finite pixels")
+        py, px = max(0, (ny - img.shape[0]) // 2), max(0, (nx - img.shape[1]) // 2)
+        img = np.pad(img, ((py, py), (px, px)))
+        cy, cx = (img.shape[0] - ny) // 2, (img.shape[1] - nx) // 2
+        img = img[cy : cy + ny, cx : cx + nx]
+        coef[i] = np.einsum("kyx,yx->k", modes, img / img.sum() - mean)
+    return coef
+
+
+def basis_psf_images(basis, coef):
+    """The PSF images mean + sum_k c_k B_k on the data's pixel grid, (..., n, n) for coef (..., K)."""
+    return basis["mean"] + np.einsum("...k,kyx->...yx", np.asarray(coef, dtype=float), basis["modes"])
+
+
+def psf_params(model):
+    """The sampled PSF parameters of a model from build_likelihood, by
+    name: n, fwhm, e1, e2 (each one value per image) for the Moffat, coef
+    (K values per image) for the basis PSF."""
+    psf = model.models.pixelated_batch_model.model.psf
+    if model.meta.psf_kind == "basis":
+        return {"coef": psf.weights.coef}
+    return {"n": psf.n, "fwhm": psf.Rd.fwhm, "e1": psf.q.e1, "e2": psf.q.e2}

@@ -8,9 +8,10 @@ def build_posterior(model: "ap.Model"):
     its gradient functions. These are returned as JAX jitted functions, so their
     first use will be quite slow and then fast afterwards.
 
-    `t` is the diffusion time of the host prior (0 = sharpest, 1 = broadest)
-    and `extra_var` is added to the data variance in the likelihood; together
-    they define an annealed posterior. Note the returned functions follow the
+    `t` is the diffusion time of the host prior (0 = its smallest noise
+    level, 1 = its largest) and `extra_var` is added to the data variance in
+    the likelihood; the defaults give the posterior itself. Note the returned
+    functions follow the
     scipy-minimize convention (negative log posterior); a sampler that wants
     the log density must negate them.
 
