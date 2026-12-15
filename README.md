@@ -69,7 +69,8 @@ image is projected onto the basis and the PSF of an epoch is
 prior centred on the projection (`prior_widths["psf_basis"]`, one width or
 one per mode, which has no default). The images are effective PSFs (the
 pixel's response included); `novamac.psf` describes how they are converted
-for a render that works finer than the data.
+for a render that works finer than the data. `psf_upsample` and
+`ps_upsample` must be odd with a basis PSF.
 
 Everything the inference needs is given at construction; reading a
 particular survey's data and preparing it (cutting cutouts, calibrations,
@@ -90,6 +91,36 @@ prior's noise range and should be checked for a new prior: `tether_rho_end`
 noise level) and `release_t["psf"]` (the diffusion time at which the PSF is
 released).
 
+## An example
+
+A mock with a known answer: a host galaxy drawn from the host prior, a
+transient on it, and 15 epochs of 27 x 27 pixel cutouts at 0.2 arcsec per
+pixel in g, nine of them templates from before the transient. Every epoch
+has its own pointing, rotation, seeing, sky level and noise, and the PSF
+and WCS given to the fit carry calibration errors.
+
+![Cutouts and PSFs of six epochs of the mock](docs/figures/mock_060_inputs.png)
+
+*The inputs, for six of the 15 epochs. Top: the cutouts, with the sky
+subtracted for display; the ticks point at the transient. Bottom: the PSF
+of each epoch, given to this run as Moffat parameters. The other inputs
+are a WCS, a variance plane and a sky estimate per epoch, and the
+transient's position.*
+
+`nm.sample()` ran 16 chains, about 12 minutes of sampling on one GPU (an
+NVIDIA A100), and kept 80 draws of the posterior.
+
+![Posterior scene, residuals and light curve of the mock](docs/figures/mock_060_outputs.png)
+
+*The outputs. Left: the true scene, the mean of the 80 draws and two of
+the draws, as ln of the surface brightness on the scene grid (128 x 128,
+three scene pixels per data pixel); the dotted circle is the area every
+cutout covers. The draws differ where the data do not decide: the fine
+structure, and everything outside the circle. Top right: the posterior sd
+of the scene, and the residuals of all data pixels in units of the noise
+against a unit normal. Bottom right: the transient's flux at its six
+epochs against the true light curve.*
+
 ## The sampler
 
 Two phases (`tether.py` explains the method, `inference.py` the loop):
@@ -107,9 +138,9 @@ prior and `nm.diagnose_stall()` examines a chain whose acceptance has
 collapsed. `old_experiments.md` lists the alternatives that were tried on
 the way to this design and why they were dropped.
 
-`novamac.testing` makes a random (untrained) prior checkpoint and
-model-consistent synthetic cutouts, enough to run the whole pipeline without
-data.
+`novamac.testing` makes a random (untrained) prior checkpoint,
+model-consistent synthetic cutouts and a small PSF basis, enough to run the
+whole pipeline without data.
 
 ## Layout
 
@@ -124,11 +155,13 @@ data.
 | `jacobian.py` | the analytic curvature and Jacobian diagonal of the scene that the masses and the softened likelihood use |
 | `psf.py` | the two PSF representations: Moffat parameters from PSF images; the basis PSF (loading a basis, projecting PSF images onto it, the fine images of the render) |
 | `init_scene.py` | the initial estimates from the data: drizzle stack, soft threshold, the prior's flux transform, border sky, initial fluxes; the AstroPhot array convention |
+| `align.py` | resampling of a scene onto an image's pixel grid through its WCS, for the initial estimates |
 | `products.py` | the files a run writes and their readers |
 | `plots.py`, `diagnostics.py` | figures and post-mortems from the products |
-| `build_likelihood.py`, `build_prior.py` | the AstroPhot model and its priors (the host prior from `host_prior`, Gaussian priors on the rest) |
+| `build_likelihood.py`, `build_prior.py`, `build_posterior.py` | the AstroPhot model, its priors (the host prior from `host_prior`, Gaussian priors on the rest) and the log posterior density with its gradient |
 | `host_prior/` | the vendored host-galaxy diffusion prior loader (`load_prior`, `Prior`) |
-| `testing.py` | synthetic prior and cutouts |
+| `testing.py` | synthetic prior, cutouts and PSF basis |
+| `utils.py` | logging, timers, JSON output, the fit of the noise model to a variance plane |
 | `_backend.py` | pins caskade to jax and jax to float32 with full-precision matmuls; imported first |
 
 ## Tests
