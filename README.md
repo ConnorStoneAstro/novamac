@@ -91,6 +91,47 @@ prior's noise range and should be checked for a new prior: `tether_rho_end`
 noise level) and `release_t["psf"]` (the diffusion time at which the PSF is
 released).
 
+## Rubin visit images
+
+For Rubin (LSSTCam) data, `sample_rubin_lightcurve` does all of the above
+from a position, a band and a time window:
+
+```python
+from novamac.rubin import rubin_butler, sample_rubin_lightcurve
+
+butler = rubin_butler("~/.rsp_token")     # or any lsst.daf.butler.Butler that holds visit_image
+nm = sample_rubin_lightcurve(
+    ra, dec, "r", (60855.0, 60885.0),      # degrees (ICRS); MJD (TAI) window that holds the transient
+    butler=butler, prior="path/to/host_prior/final", out_dir="fits/sn1",
+)
+```
+
+It finds the visit images of that band that cover the position, cuts a
+27 x 27 pixel cutout of each with its variance, mask, WCS and PSF model,
+and runs `Novamac` with the basis PSF: the Piff model of each epoch at the
+position, projected onto an eigen-basis of Rubin PSF models that ships with
+the package (the mean and 40 modes of a principal component analysis of
+Data Preview 2 Piff models, `rubin_psf_basis`). The epochs inside the
+window hold the transient. `templates=` says which others are templates:
+`"outside"` (the default: every other visit, at most `max_templates=20` of
+them), a second `(start, end)` window, or `None` for no templates. When
+there are more candidates than `max_templates`, they are ranked by seeing
+and separately by limiting magnitude, and the ones whose worse rank of the
+two is lowest are kept: a template has to be among the best in both. Any other keyword goes to `Novamac`.
+
+The Rubin pipelines are needed for the collection only, and novamac does
+not depend on them. `rubin_butler(token)` connects to the Rubin Science
+Platform's Butler server (Data Preview 2) from anywhere, with an RSP access
+token of scope `read:image`. The cutouts are saved to
+`<out_dir>/<name>_cutouts.h5`; pass that file as `cutouts=` in place of the
+butler to sample again, or to collect where the pipelines are installed and
+sample where the GPU is (`collect_rubin_cutouts`, `save_rubin_cutouts`).
+
+The prior width of the PSF coefficients (`psf_prior_width`, 3e-4) is
+provisional: it is three times the pixel noise of a Piff model, about
+0.25% in PSF size, until fits of reserved stars measure how far the
+pipeline's PSF models are from the truth.
+
 ## An example
 
 A mock with a known answer: a host galaxy drawn from the host prior, a
@@ -154,6 +195,7 @@ whole pipeline without data.
 | `ddsum.py` | double-float sums in float32, so the acceptance test of an HMC transition does not depend on how the log density's terms are added up |
 | `jacobian.py` | the analytic curvature and Jacobian diagonal of the scene that the masses and the softened likelihood use |
 | `psf.py` | the two PSF representations: Moffat parameters from PSF images; the basis PSF (loading a basis, projecting PSF images onto it, the fine images of the render) |
+| `rubin.py`, `data/` | `sample_rubin_lightcurve`: cutouts of Rubin visit images through a Butler, the Rubin PSF basis, the inputs for `Novamac` |
 | `init_scene.py` | the initial estimates from the data: drizzle stack, soft threshold, the prior's flux transform, border sky, initial fluxes; the AstroPhot array convention |
 | `align.py` | resampling of a scene onto an image's pixel grid through its WCS, for the initial estimates |
 | `products.py` | the files a run writes and their readers |

@@ -94,8 +94,9 @@ def fit_moffat_psf(psf, upsample=1, variance=None, ellipse=True, init=None, max_
     variance   (h, w) per-pixel variance for the fit's weights; None uses a
                flat variance, i.e. a plain least-squares fit of the shape
     ellipse    elliptical (q, PA free) or circular (q = 1, PA = 0) Moffat
-    init       dict of starting values (n, Rd, q, PA); AstroPhot initialises
-               the rest from the image
+    init       dict of starting values (n, Rd, q, PA). The defaults are n = 3
+               with the Rd (target pixels) at which such a Moffat has the
+               image's peak, and AstroPhot's own for q and PA
     max_iter, relative_tolerance, verbose   passed to AstroPhot's LM fitter
     Returns a dict with n, Rd (target pixels), q, PA (rad), fwhm (target
     pixels, along the major axis), chi2 (reduced, of the fit), message (the
@@ -111,9 +112,14 @@ def fit_moffat_psf(psf, upsample=1, variance=None, ellipse=True, init=None, max_
         variance = np.full(psf.shape, (1e-3 * float(psf.max())) ** 2)
     target = ap.PSFImage(data=psf, upsample=int(upsample), variance=np.asarray(variance, dtype=float))
     target.normalize()
+    # AstroPhot's own starting n and Rd, from the image's radial profile, can be far off for a PSF that is broad for
+    # its stamp (Rd of 0.1 pixel on 25-pixel Rubin PSF models with a FWHM above about 6 pixels), and the fit stalls
+    # there. A unit-sum Moffat peaks at (n - 1) / (pi Rd^2), which gives an Rd close to the image's for any index.
+    peak = float(psf.max() / psf.sum())
+    start = {"n": 3.0, "Rd": np.sqrt(2.0 / (np.pi * peak)) / int(upsample)}
     model = ap.Model(
         name="psf", model_type="moffat ellipse psf model" if ellipse else "moffat psf model", target=target,
-        **(init or {}),
+        **{**start, **(init or {})},
     )  # fmt: skip
     model.initialize()
     result = ap.fit.LM(model, max_iter=max_iter, relative_tolerance=relative_tolerance, verbose=verbose).fit()

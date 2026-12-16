@@ -265,6 +265,30 @@ def test_run_end_to_end(prior_dir, synthetic, tmp_path):
     assert nm.likelihood_fluxes()["mean"].shape == (1, nm.n_images)
 
 
+def test_fit_noise_model_line_and_parabola():
+    """The straight line of a plane built from the pixel values is recovered
+    exactly with no second-order term; per-pixel scatter of the plane does not
+    bias it; and a plane that curves with the data gives its second-order term
+    as the change of the variance across the data's range over the median
+    variance."""
+    from novamac.utils import fit_noise_model
+
+    rng = np.random.default_rng(0)
+    data = 500.0 + rng.normal(0, 30.0, (3, 27, 27))
+    data[:, 10:17, 10:17] += 400.0 * rng.uniform(0, 1, (3, 7, 7))  # a source, so the data span a range
+    line = 200.0 + 0.7 * data
+    floor, gain, scatter, curvature = fit_noise_model(data, line)
+    assert np.allclose(floor, 200.0) and np.allclose(gain, 0.7) and scatter.max() < 1e-10 and np.abs(curvature).max() < 1e-8
+    noisy = line * (1 + 0.005 * rng.normal(size=line.shape))  # per-pixel calibrations: half a percent about the line
+    floor, gain, scatter, curvature = fit_noise_model(data, noisy)
+    assert np.allclose(gain, 0.7, rtol=0.02) and np.allclose(scatter, 0.005, rtol=0.2) and abs(np.median(curvature)) < 0.01
+    c = 2e-4
+    curved = noisy + c * (data - 500.0) ** 2
+    _, _, _, curvature = fit_noise_model(data, curved)
+    expect = c * np.ptp(data, axis=(1, 2)) ** 2 / np.median(curved, axis=(1, 2))
+    assert np.allclose(curvature, expect, rtol=0.1) and np.median(curvature) > 0.01
+
+
 def test_run_model_variance(prior_dir, synthetic, tmp_path):
     """The default variance, from the model: data that hold the sky, with a
     variance plane built from the pixel values. The noise model is fitted from

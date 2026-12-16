@@ -88,6 +88,19 @@ def get_fluxes(model):
     )  # shape (P, N)
 
 
+def _clipped_polyfit(x, y, keep, degree, n_iter, clip):
+    """Least-squares polynomial of y against x over the pixels of `keep`, with
+    iterated sigma clipping of the residuals. Returns (coefficients, highest
+    order first, the residuals of every pixel, the pixels kept)."""
+    keep = keep.copy()
+    for it in range(n_iter + 1):
+        coef = np.polyfit(x[keep], y[keep], degree)
+        resid = y - np.polyval(coef, x)
+        if it < n_iter:
+            keep &= np.abs(resid) < clip * max(1.4826 * np.median(np.abs(resid[keep])), 1e-12 * np.median(y[keep]))
+    return coef, resid, keep
+
+
 def fit_noise_model(data, variance, mask=None, n_iter=3, clip=5.0):
     """
     The noise model of each image from its variance plane: the straight line
@@ -98,25 +111,32 @@ def fit_noise_model(data, variance, mask=None, n_iter=3, clip=5.0):
     the data units per electron whatever the noise in the pixels.
 
     data, variance (N, H, W), mask (N, H, W) True for pixels to leave out.
-    Returns (floor (N,), gain (N,), scatter (N,)): scatter is the rms of the
-    kept pixels' variance about the line over their median variance. It is
-    ~0 for a plane built from the pixel values; a plane that follows a smooth
-    or noiseless image instead scatters about the line and its fitted slope
-    is too shallow (the noise of the data is in the abscissa), so give that
-    plane's floor and gain directly.
+    Returns (floor (N,), gain (N,), scatter (N,), curvature (N,)).
+
+    scatter is the rms of the kept pixels' variance about the line over their
+    median variance. It is ~0 for a plane built from the pixel values with one
+    read noise and gain, and a fraction of a percent for one with per-pixel
+    calibrations; a plane that follows a smooth or noiseless image instead
+    scatters about the line and its fitted slope is too shallow (the noise of
+    the data is in the abscissa), so give that plane's floor and gain directly.
+
+    curvature is the second-order term of a parabola fitted the same way, as
+    the amount it moves the variance across the range of the data, over the
+    median variance (signed). It is 0 for a response that is linear in the
+    flux; in one image it is as noisy as the scatter, so judge it over the
+    images.
     """
     data, variance = np.asarray(data, dtype=float), np.asarray(variance, dtype=float)
     N = data.shape[0]
-    floor, gain, scatter = np.zeros(N), np.zeros(N), np.zeros(N)
+    floor, gain, scatter, curvature = np.zeros(N), np.zeros(N), np.zeros(N), np.zeros(N)
     for n in range(N):
         x, y = data[n].ravel(), variance[n].ravel()
         keep = np.isfinite(x) & np.isfinite(y) & (y > 0)
         if mask is not None:
             keep &= ~np.asarray(mask[n], dtype=bool).ravel()
-        for it in range(n_iter + 1):
-            b, a = np.polyfit(x[keep], y[keep], 1)
-            resid = y - (a + b * x)
-            if it < n_iter:
-                keep &= np.abs(resid) < clip * max(1.4826 * np.median(np.abs(resid[keep])), 1e-12 * np.median(y[keep]))
-        floor[n], gain[n], scatter[n] = a, b, np.sqrt(np.mean(resid[keep] ** 2)) / np.median(y[keep])
-    return floor, gain, scatter
+        (b, a), resid, kept = _clipped_polyfit(x, y, keep, 1, n_iter, clip)
+        floor[n], gain[n], scatter[n] = a, b, np.sqrt(np.mean(resid[kept] ** 2)) / np.median(y[kept])
+        # the parabola about the data's median (the second-order coefficient does not depend on the origin)
+        coef, _, kept = _clipped_polyfit(x - np.median(x[keep]), y, keep, 2, n_iter, clip)
+        curvature[n] = coef[0] * np.ptp(x[kept]) ** 2 / np.median(y[kept])
+    return floor, gain, scatter, curvature

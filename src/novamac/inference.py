@@ -673,11 +673,18 @@ class Novamac:
         plane = np.array([np.median(1.0 / self.weight[n][usable[n]]) for n in range(self.n_images)])
         if self.noise_floor is None:
             variance = 1.0 / np.where(self.weight > 0, self.weight, np.nan)
-            self.noise_floor, self.noise_gain, scatter = fit_noise_model(self.data, variance, ~usable)
-            source = f"fitted from the variance plane against the data (rms scatter about the line {np.median(scatter):.2g} of the variance, max {scatter.max():.2g})"
-            if np.median(scatter) > 1e-3:
+            self.noise_floor, self.noise_gain, scatter, curvature = fit_noise_model(self.data, variance, ~usable)
+            source = (f"fitted from the variance plane against the data (rms scatter about the line {np.median(scatter):.2g} of the variance, "
+                      f"max {scatter.max():.2g}; second-order term of a parabola over the data's range {np.median(curvature):+.2g} of the "
+                      f"variance, largest {curvature[np.argmax(np.abs(curvature))]:+.2g})")  # fmt: skip
+            # 1% of the variance for both: per-pixel calibrations (read noise, dark current, flat field) scatter a pipeline's
+            # plane about the line by a fraction of a percent, and the parabola's term of one image is as noisy as that scatter
+            if np.median(scatter) > 1e-2:
                 log("WARNING: the variance plane is not a straight line in the data pixel by pixel, so it was not built from these pixel "
                     "values (or the data do not hold the sky): the fitted gain is then too shallow. Give noise_floor and noise_gain.")  # fmt: skip
+            if abs(np.median(curvature)) > 1e-2:
+                log("WARNING: the variance plane curves with the data (the second-order term above): the response may not be linear "
+                    "at these fluxes, and the noise model is a straight line.")  # fmt: skip
             # a plane that does not rise with the flux (the fitted gain moves the variance by less than a part in a
             # million across the image's data, i.e. it is rounding): that image keeps its plane's level as a constant variance
             span = np.array([np.ptp(self.data[n][usable[n]]) for n in range(self.n_images)])
