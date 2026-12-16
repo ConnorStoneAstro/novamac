@@ -335,7 +335,7 @@ def rubin_inputs(cutouts, time_window, templates="outside", *, max_templates=20,
     return inputs
 
 
-def sample_rubin_lightcurve(ra, dec, band, time_window, *, prior, butler=None, cutouts=None, templates="outside",
+def sample_rubin_lightcurve(ra, dec, band, time_window, *, prior=None, butler=None, cutouts=None, templates="outside",
                             max_templates=20, size=27, collections=None, n_modes=None,
                             psf_prior_width=RUBIN_PSF_PRIOR_WIDTH, sky_fraction=0.01, out_dir=".", name=None, plot=True,
                             **novamac_args):
@@ -349,7 +349,8 @@ def sample_rubin_lightcurve(ra, dec, band, time_window, *, prior, butler=None, c
                             (t0, t1) window, or None for no templates (select_epochs)
       max_templates         at most this many templates, those among the best in both seeing and depth
                             (select_epochs; None: all)
-      prior                 host prior checkpoint directory, or a loaded host_prior.Prior
+      prior                 host prior checkpoint directory, or a loaded host_prior.Prior; None for the
+                            fallback Gaussian-field prior (grf_prior.py)
       butler                an lsst.daf.butler.Butler that holds visit_image (rubin_butler makes one), or
       cutouts               the cutouts of an earlier collection in place of the butler: the path of a
                             <name>_cutouts.h5 file or the dict of collect_rubin_cutouts, for this

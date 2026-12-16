@@ -49,6 +49,7 @@ so a run can be sampled in one job and plotted in another by constructing
 the same Novamac again.
 """
 
+import dataclasses
 import json
 import traceback
 from functools import partial
@@ -78,7 +79,8 @@ from .hmc import (
     sampler_sde,
     settled_step_size,
 )
-from .host_prior import Prior, load_prior
+from .grf_prior import grf_prior
+from .host_prior import LogFluxTransform, Prior, load_prior
 from .init_scene import (
     aperture_fluxes,
     border_sky,
@@ -354,7 +356,7 @@ class Novamac:
         CD,
         zeropoint,
         ps_center,
-        prior,
+        prior=None,
         psf_n=None,
         psf_Rd=None,
         psf_q=None,
@@ -418,7 +420,9 @@ class Novamac:
                                     (build_likelihood)
           zeropoint                 AB zero point of the data: 1 data unit = 10^((8.90 - zp) / 2.5) Jy
           ps_center (P, 2)          initial tangent-plane position of the point source(s), arcsec
-          prior                     host prior checkpoint directory, or a loaded host_prior.Prior
+          prior                     host prior checkpoint directory, or a loaded host_prior.Prior. None: the
+                                    fallback, a Gaussian random field (grf_prior.py) on 128 x 128 scene
+                                    pixels of scene_pixel_scale (default: half the data's pixel)
 
         Optional initial values (estimated from the data when None):
           ps_flux (P, N)            initial point-source flux per image (aperture photometry)
@@ -567,6 +571,9 @@ class Novamac:
             raise ValueError("non-finite or negative weight in unmasked pixels")
 
         # Prior and units
+        self.data_pixel_scale = data_pixel_scale(self.CD)
+        if prior is None:  # the fallback (grf_prior.py)
+            prior = grf_prior(pixel_scale=self.data_pixel_scale / 2 if scene_pixel_scale is None else scene_pixel_scale)
         self.prior = prior if isinstance(prior, Prior) else load_prior(prior)
         cfg = self.prior.config
         if prior_pixel_scale is None:
@@ -580,13 +587,23 @@ class Novamac:
             else scene_pixel_scale
         )
         self.scene_shape = (int(self.prior.size), int(self.prior.size))
-        self.data_pixel_scale = data_pixel_scale(self.CD)
         # The model renders scale * I with I in the prior's units (nJy per native
         # prior pixel; average pooling keeps the units) and scale * I in data
         # units per arcsec^2, so the scale is a fixed unit conversion,
         #     scale = (1 / prior pixel area) * (data units per nJy).
         self.njy_per_count = 10 ** ((8.90 - self.zeropoint) / 2.5) * 1e9
         self.scene_scale0 = 1.0 / (self.prior_pixel_scale**2 * self.njy_per_count)
+        if self.prior.transform is None:
+            # A prior without flux units (grf_prior). The initial scene still goes through the flux transform
+            # (init_scene.py); its softening is the sky noise of a stack of the templates (of all images when
+            # the stack uses them all), as a surface brightness in the scene's units.
+            n_templates = int(np.sum(self.is_template))
+            n_stack = n_templates if n_templates >= int(self.init_min_templates) else N
+            good = unmasked & (self.weight > 0)
+            noise = np.sqrt(np.median(1.0 / self.weight[good]) / n_stack) / self.data_pixel_scale**2  # data units per arcsec^2
+            softening = float(noise / self.scene_scale0)
+            self.prior = dataclasses.replace(self.prior, transform=LogFluxTransform(softening=softening),
+                                             config={**cfg, "transform": {"softening": softening}})  # fmt: skip
         if self.init_image is not None and self.init_image.shape != self.scene_shape:
             raise ValueError(
                 f"init_image must be on the scene grid {self.scene_shape} (the prior's), got {self.init_image.shape}"
@@ -826,7 +843,7 @@ class Novamac:
             f"; scale = {self.scene_scale0:.4g} (ZP {self.zeropoint:g}: {self.njy_per_count:.4g} nJy/count, "
             f"prior pixel {self.prior_pixel_scale**2:g} arcsec^2)"
             + (f"; the prior sees the scene x{self.prior_scene_factor:g} brighter (prior_scene_factor)" if self.prior_scene_factor != 1 else ""),
-            f"  prior: trained on a {prior.size}x{prior.size} grid (pool {prior.pool_factor}), sigma in "
+            f"  prior: {'Gaussian field' if prior.architecture == 'grf' else 'trained'} on a {prior.size}x{prior.size} grid (pool {prior.pool_factor}), sigma in "
             f"[{prior.sigma_min:.3g}, {prior.sigma_max:.3g}]; one prior pixel = {prior_pix:.3f} arcsec vs the "
             f"{pix_scale:.4f} arcsec scene pixel (ratio {prior_pix / pix_scale:.2f}"
             + (": the prior sees structures that many times larger than it was trained on)" if abs(prior_pix / pix_scale - 1) > 1e-3 else ")"),

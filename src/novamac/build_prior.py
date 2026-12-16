@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .ddsum import as_pair, dd_add, dd_scale, dd_sum
+from .grf_prior import GRFEnergy
 from .host_prior import Prior, VESDE, load_prior
 from .host_prior._net import NCSNppEncoderEnergy, NCSNppEnergy, energy_map
 
@@ -47,8 +48,8 @@ def host_log_prob_pair(prior, x, sigma, pixel_offset=0.0):
     level `pixel_offset` taken off each before the sum, added with TwoSums
     instead of a plain float32 sum. The networks' energy maps are read
     directly (an encoder prior has one per resolution, each cell standing for
-    the area of the scene pixels it covers); any other model falls back on
-    its plain total.
+    the area of the scene pixels it covers), as are the Gaussian field's
+    Fourier modes; any other model falls back on its plain total.
     """
     model = prior.model
     batched, _ = prior._as_batch(x)
@@ -64,6 +65,8 @@ def host_log_prob_pair(prior, x, sigma, pixel_offset=0.0):
         return dd_add(*parts)
     if isinstance(model, NCSNppEnergy):
         return dd_sum(-(energy_map(model.net(x1, sigma), sigma, model.net.config.energy_form, model.data_std) - pixel_offset))
+    if isinstance(model, GRFEnergy):
+        return dd_sum(-(model.mode_energy(x1, sigma) - pixel_offset))
     return as_pair(prior.log_prob(x1, sigma, pixel_offset))
 
 

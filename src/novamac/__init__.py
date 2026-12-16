@@ -17,6 +17,7 @@ from .build_posterior import build_posterior
 from .utils import get_fluxes, log, enable_console_logging
 from . import host_prior
 from . import init_scene, hmc, tether, products, plots, diagnostics
+from .grf_prior import grf_prior
 from .inference import Novamac
 from .rubin import sample_rubin_lightcurve
 from .psf import (
@@ -35,6 +36,7 @@ _backend.configure()  # after AstroPhot (which turns x64 on at import)
 __all__ = (
     "Novamac",
     "sample_rubin_lightcurve",
+    "grf_prior",
     "fit_moffat_psf",
     "fit_moffat_psfs",
     "moffat_to_shape",

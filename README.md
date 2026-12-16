@@ -16,9 +16,11 @@ pip install -e ".[test]"    # with pytest
 
 Python 3.12 or later. The dependencies (`jax`, `equinox`, `astrophot`,
 `caskade`, `astropy`, `h5py`, `numpy`, `matplotlib`) are installed with the
-package; for a GPU install the matching `jax[cuda]` build first. The host
-prior is not part of the package: it is a checkpoint directory
+package; for a GPU install the matching `jax[cuda]` build first. A trained
+host prior is not part of the package: it is a checkpoint directory
 (`config.json` and the weights) read by `novamac.host_prior.load_prior`.
+Without one, `novamac` uses a built-in Gaussian-field prior (see "The
+fallback prior").
 
 Import `novamac` before anything that imports `caskade` or `astrophot`: the
 package pins caskade's backend to jax and jax to float32 with full-precision
@@ -36,7 +38,7 @@ nm = Novamac(
     psf_n=psf_n, psf_Rd=psf_Rd, psf_q=psf_q, psf_PA=psf_PA,              # Moffat PSF per image
     zeropoint=27.5, ps_center=[[x, y]],                                  # units; transient position (arcsec)
     sky=sky, sky_err=sky_err,                                            # the pipeline's sky estimate and its error
-    prior="path/to/host_prior/final",                                    # checkpoint directory
+    prior="path/to/host_prior/final",                                    # checkpoint directory; omit for the fallback prior
     out_dir="fits/01234567", name="01234567_g",
 )
 nm.sample()      # writes chain files, trace, Tweedie estimates, timings to out_dir
@@ -90,6 +92,80 @@ prior's noise range and should be checked for a new prior: `tether_rho_end`
 (the bottom of the ladder, which must not be below the prior's smallest
 noise level) and `release_t["psf"]` (the diffusion time at which the PSF is
 released).
+
+## The fallback prior
+
+Without a trained prior (`prior=None`, the default) the scene gets a
+Gaussian random field in `x = ln(brightness)`, the coordinate the trained
+priors work in, with an isotropic power spectrum of slope 4:
+
+    P(kappa) = a * kappa**-4,    a = 0.003 arcsec^-2,    kappa in cycles per arcsec
+
+(`P` in `x^2 arcsec^2`). This is a penalty on curvature, the thin-plate
+prior: the energy is `1/2 * integral (laplacian x)^2 d^2r / (a * (2 pi)^4)`,
+so the Laplacian of `x` is white noise with an rms of about 2.2 per arcsec^2
+when averaged over one square arcsecond. A straight ramp in `x`, an
+exponential profile in brightness, costs nothing.
+
+The slope and amplitude were fitted to the spectrum of 62 scenes drawn from
+a prior trained on Euclid galaxies. A form with a free slope gave 3.99 (3.88
+to 4.11), and the power law agrees with the measured spectrum within 0.1 dex
+for wavelengths of 0.6 to 3 arcsec. Two features of that spectrum are left
+out on purpose:
+
+- a white floor at the smallest scales, which is the pixel noise of the
+  images the prior was trained on. The sampler evaluates any prior at a
+  small noise level, which adds a floor of its own.
+- less power than the power law above about 6 arcsec. That may be a
+  property of the 12.8 arcsec training cutouts and their selection, and on
+  those scales the data usually decide.
+
+The mean level is free: the prior says nothing about the mean of `x` over
+the scene (the mode at `kappa = 0` has no weight in the energy), so the data
+set it, sampled along with the rest of the scene. The prior therefore
+carries no flux units, and only the shape of the scene about its own level
+is constrained. With no detected host the data bound that level only from
+above, and whether it then needs a wide prior of its own is to be seen in
+the first fits.
+
+The amplitude is fixed on the sky, so it is the same field on any grid. On a
+scene of `N x N` pixels of `p` arcsec, the Fourier mode `(i, j)` has
+`kappa = hypot(i, j) / (N p)` and a variance of `P(kappa) / p^2`, in the
+convention where white noise of variance `s^2` has `s^2` in every mode. The
+standard deviation of the field on that grid (without the mean) is the
+prior's scale, which sets the width of the tether; it grows with the size of
+the scene and is 1.7 on 12.8 arcsec.
+
+A Gaussian field stays Gaussian when noise is added, so every noise level
+the sampler asks a prior for exists in closed form: the spectrum becomes
+`P + sigma^2`, the score is exact and the denoiser is the Wiener filter
+`P / (P + sigma^2)` mode by mode. Nothing is trained and nothing is loaded.
+
+The field is not tied to a grid, so the scene grid is a choice. With
+`prior=None` it is 128 x 128 scene pixels of half the data's pixel, or of
+`scene_pixel_scale` if that is given. For another size build the prior
+yourself:
+
+```python
+from novamac import Novamac, grf_prior
+
+nm = Novamac(prior=grf_prior(size=64, pixel_scale=0.2), ...)
+```
+
+`nm.geometry_report()` says whether the cutouts and the PSF fit in the
+scene. The initial scene (the stack of the templates) still goes through
+the flux transform the trained priors use, which needs a brightness to
+soften at: with this prior it is the sky noise of that stack, estimated
+from the variance planes. The noise levels run from 0.05 to 500
+(`sigma_min`, `sigma_max` of `grf_prior`), the range the sampler's default
+ladder was set for.
+
+What to expect is known only from two mock fits with a Gaussian field that
+used the measured spectrum, not this power law: the transient fluxes were
+almost the same as under the trained prior, and the scenes were worse (no
+compact sources, dark patches in the faint regions, a wider posterior). It
+is a prior for getting a light curve without a trained model, not for the
+host's image.
 
 ## Rubin visit images
 
@@ -202,6 +278,7 @@ whole pipeline without data.
 | `plots.py`, `diagnostics.py` | figures and post-mortems from the products |
 | `build_likelihood.py`, `build_prior.py`, `build_posterior.py` | the AstroPhot model, its priors (the host prior from `host_prior`, Gaussian priors on the rest) and the log posterior density with its gradient |
 | `host_prior/` | the vendored host-galaxy diffusion prior loader (`load_prior`, `Prior`) |
+| `grf_prior.py` | the fallback prior: a Gaussian random field of slope 4 with a free mean level (`grf_prior`) |
 | `testing.py` | synthetic prior, cutouts and PSF basis |
 | `utils.py` | logging, timers, JSON output, the fit of the noise model to a variance plane |
 | `_backend.py` | pins caskade to jax and jax to float32 with full-precision matmuls; imported first |
