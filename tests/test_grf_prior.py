@@ -72,7 +72,7 @@ def test_run_with_the_field(synthetic, tmp_path):
     assert nm.prior.transform.softening > 0
     trace = nm.sample()
     tether, total = int(trace["anneal_steps"]), int(trace["steps_done"])
-    assert 3 * 2 * 8 <= tether <= 3 * 48 and total == tether + 16
+    assert 3 * 2 * 8 <= tether <= 3 * 48 and total == tether + FAST["hold_steps"]
     for k in ("loglik", "logdensity", "logprior", "accept_prob"):
         assert len(trace[k]) == total and np.all(np.isfinite(trace[k])), k
     assert np.all(np.isfinite(trace["logtie"][:tether])) and np.all(np.isfinite(trace["cond_mean"]))
