@@ -20,9 +20,8 @@ t = 0, whose states from draws_from_step on are the posterior draws).
                                the same states: exp(z + rho^2 score(z)) in
                                the tether phase, the denoised scene x is
                                tied to
-  {name}_sample_fluxes.pdf     light curve from every saved state, the
-                               reference light curve overlaid, the posterior
-                               draws highlighted
+  {name}_sample_fluxes.pdf     light curve of the posterior draws, coloured
+                               by chain, the reference light curve overlaid
   {name}_sample_flux_trace.pdf point-source flux of each non-template image
                                vs saved step
   {name}_sample_alignment_trace.pdf  image alignment offsets dx, dy (arcsec,
@@ -240,9 +239,9 @@ def _trace_panel(ax, saved_step, series, n_chains, trace, ylabel, log_scale=Fals
 
 
 def plot_lightcurve(nm, fluxes=None, trace=None):
-    """Flux vs MJD (or image index) for every saved state; the posterior
-    draws (products.draw_states) are highlighted, the states before them are
-    grey. The reference light curve, if given, is overlaid."""
+    """Flux vs MJD (or image index) of the posterior draws
+    (products.draw_states), one colour per chain. The reference light curve,
+    if given, is overlaid as black crosses."""
     trace = nm.load_trace() if trace is None else trace
     n_chains = int(trace["num_chains"])
     fluxes = collect_fluxes(nm.files, n_chains) if fluxes is None else fluxes
@@ -255,19 +254,15 @@ def plot_lightcurve(nm, fluxes=None, trace=None):
         fig, ax = plt.subplots(figsize=(8, 5))
         for c in range(n_chains):
             color = chain_color(c, n_chains)
-            for k in np.where(~final)[0]:
-                ax.scatter(x[keep], fluxes[c, k, p, keep], s=4, c="0.6", alpha=0.3, lw=0)
             for k in np.where(final)[0]:
                 ax.scatter(x[keep], fluxes[c, k, p, keep], s=12, color=color, alpha=0.8, lw=0)
-            ax.scatter([], [], color=color, label=f"chain {c} (posterior draws)")
-        ax.scatter([], [], c="0.6", label="earlier states")
         if nm.reference_flux is not None:
             ax.scatter(x[keep], nm.reference_flux[keep], c="k", marker="x", label="reference", zorder=5)
+            ax.legend()
         ax.set_yscale("log")
         ax.set_xlabel("MJD" if nm.mjd is not None else "image")
         ax.set_ylabel("Flux")
         ax.set_title(f"{nm.name}: point source {p} light curve")
-        ax.legend()
         path = nm.files.figure("sample_fluxes" + ("" if p == 0 else f"_ps{p}"))
         fig.savefig(path, bbox_inches="tight")
         plt.close(fig)
