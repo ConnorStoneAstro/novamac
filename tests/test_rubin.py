@@ -110,7 +110,8 @@ def test_rubin_inputs_build_a_novamac(prior_dir, tmp_path):
     assert np.allclose(inputs["crval"], [150.0, 2.0]) and not inputs["crtan"].any()
     with pytest.raises(ValueError, match="time window"):
         rubin_inputs(cutouts, (10.0, 20.0))
-    nm = Novamac(prior=prior_dir, out_dir=tmp_path, scene_pixel_scale=0.2, verbose=False, **inputs)
+    assert np.isclose(inputs["scene_pixel_scale"], 0.2 / 3)  # three scene pixels per data pixel
+    nm = Novamac(prior=prior_dir, out_dir=tmp_path, verbose=False, **{**inputs, "scene_pixel_scale": 0.2})
     assert nm.psf_coef.shape == (6, 40)
     assert np.allclose(nm.psf_coef, coef[[2, 3, 4, 5, 6, 7]], atol=1e-6)  # the PSF models projected onto the basis
     with pytest.raises(ValueError, match="exactly one"):

@@ -35,6 +35,7 @@ import h5py
 import numpy as np
 
 from .inference import Novamac
+from .init_scene import data_pixel_scale
 from .psf import load_psf_basis
 from .utils import enable_console_logging, log
 
@@ -308,12 +309,14 @@ def rubin_inputs(cutouts, time_window, templates="outside", *, max_templates=20,
     The keyword arguments of `Novamac` for a set of Rubin cutouts (the dict
     of collect_rubin_cutouts), everything but the prior and the output
     location: the epochs chosen by time_window and templates (select_epochs),
-    the WCS with its tangent point at the target, the basis PSF
-    (rubin_psf_basis with n_modes modes, the coefficients under a Gaussian
-    prior of width psf_prior_width about the projection of each epoch's PSF
-    model) and, the images being sky-subtracted, a Gaussian prior on each
-    epoch's residual sky centred on zero with a width of sky_fraction of the
-    sky level the pipeline subtracted (None: no prior on the sky).
+    the WCS with its tangent point at the target, a scene grid of three scene
+    pixels per data pixel (scene_pixel_scale, whatever pixel the prior was
+    trained on), the basis PSF (rubin_psf_basis with n_modes modes, the
+    coefficients under a Gaussian prior of width psf_prior_width about the
+    projection of each epoch's PSF model) and, the images being
+    sky-subtracted, a Gaussian prior on each epoch's residual sky centred on
+    zero with a width of sky_fraction of the sky level the pipeline
+    subtracted (None: no prior on the sky).
     """
     index, is_template = select_epochs(
         cutouts["mjd"], time_window, templates, psf_fwhm=cutouts["psf_fwhm"], mag_lim=cutouts["mag_lim"], max_templates=max_templates
@@ -326,7 +329,8 @@ def rubin_inputs(cutouts, time_window, templates="outside", *, max_templates=20,
         data=cutouts["data"][index], variance=cutouts["variance"][index], mask=cutouts["mask"][index], is_template=is_template,
         crpix=np.asarray(cutouts["crpix"], dtype=float)[index], crtan=np.zeros((N, 2)), crval=np.array([cutouts["ra"], cutouts["dec"]]),
         CD=CD, psf_images=cutouts["psf"][index], psf_basis=rubin_psf_basis(n_modes), psf_upsample=3, ps_upsample=9,
-        zeropoint=RUBIN_ZEROPOINT, ps_center=np.zeros((1, 2)), band=cutouts["band"], mjd=cutouts["mjd"][index],
+        scene_pixel_scale=data_pixel_scale(CD) / 3, zeropoint=RUBIN_ZEROPOINT, ps_center=np.zeros((1, 2)), band=cutouts["band"],
+        mjd=cutouts["mjd"][index],
         prior_widths={"psf_basis": psf_prior_width},
     )  # fmt: skip
     if sky_fraction is not None:

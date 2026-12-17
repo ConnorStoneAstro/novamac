@@ -193,7 +193,11 @@ window hold the transient. `templates=` says which others are templates:
 them), a second `(start, end)` window, or `None` for no templates. When
 there are more candidates than `max_templates`, they are ranked by seeing
 and separately by limiting magnitude, and the ones whose worse rank of the
-two is lowest are kept: a template has to be among the best in both. Any other keyword goes to `Novamac`.
+two is lowest are kept: a template has to be among the best in both. The
+scene is modelled on three scene pixels per data pixel (0.067 arcsec),
+whatever pixel the prior was trained on: a prior trained at another scale
+sees structures that much larger or smaller. Any other keyword goes to
+`Novamac` (`scene_pixel_scale=` for another scene pixel).
 
 The Rubin pipelines are needed for the collection only, and novamac does
 not depend on them. `rubin_butler(token)` connects to the Rubin Science
